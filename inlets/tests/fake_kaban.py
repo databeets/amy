@@ -18,6 +18,7 @@ class FakeKabanState:
         boards: dict[str, str] | None = None,
         strict_v1: bool = False,
         expected_token: str | None = None,
+        refused_refs: dict[str, tuple[int, str]] | None = None,
     ) -> None:
         self.lock = threading.Lock()
         self.boards: dict[str, str] = boards or {
@@ -33,6 +34,7 @@ class FakeKabanState:
         self.seq = 0
         self.strict_v1 = strict_v1
         self.expected_token = expected_token
+        self.refused_refs: dict[str, tuple[int, str]] = dict(refused_refs or {})
 
     def next_card_id(self) -> str:
         self.seq += 1
@@ -168,6 +170,11 @@ class FakeKabanServer:
                         if board not in state.boards:
                             self._send(404, {"error": f"board {board} not found"})
                             return
+                        ext_ref = body.get("external_ref")
+                        if isinstance(ext_ref, str) and ext_ref in state.refused_refs:
+                            status, err_msg = state.refused_refs[ext_ref]
+                            self._send(status, {"error": err_msg})
+                            return
                         if state.strict_v1:
                             for extra in ("start_date", "due_date", "parent_id"):
                                 if extra in body:
@@ -192,6 +199,7 @@ class FakeKabanServer:
                             "board": board,
                             "title": body["title"],
                             "lane": state.boards[board],
+                            "actor": body.get("actor"),
                             "body": body.get("body", ""),
                             "type": body.get("type"),
                             "goal": body.get("goal"),

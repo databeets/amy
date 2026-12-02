@@ -15,7 +15,7 @@ from amy_inlets.cli import main
 from amy_inlets.config import InletsConfig, KabanConfig
 from amy_inlets.daemon import InletDaemon
 from amy_inlets.models import InletItem
-from tests.fake_kaban import FakeKabanServer
+from tests.fake_kaban import FakeKabanServer, FakeKabanState
 
 
 class _HealthyInlet:
@@ -41,6 +41,29 @@ class _BrokenInlet:
     def poll(self, now: datetime | None = None) -> list[InletItem]:
         _ = now
         raise RuntimeError("upstream 503 outage")
+
+
+class _PartialFailureInlet:
+    name = "partial"
+
+    def poll(self, now: datetime | None = None) -> list[InletItem]:
+        _ = now
+        return [
+            InletItem(
+                external_ref="bad:card",
+                board="amy",
+                lane="inbox",
+                title="Bad card",
+                inlet="partial",
+            ),
+            InletItem(
+                external_ref="good:card",
+                board="amy",
+                lane="inbox",
+                title="Good card",
+                inlet="partial",
+            ),
+        ]
 
 
 class CliAndDaemonTests(unittest.TestCase):
@@ -168,6 +191,34 @@ feeds = ["{Path(tmp) / "missing.ics"}"]
             )
             rc = main(["run", "--config", str(cfg_path), "--once"])
             self.assertEqual(rc, 1)
+
+    def test_daemon_isolates_single_card_refusal_and_preserves_batch(self) -> None:
+        state = FakeKabanState(refused_refs={"bad:card": (409, "conflict")})
+        with tempfile.TemporaryDirectory() as tmp, FakeKabanServer(state) as srv:
+            cfg = InletsConfig(
+                state_dir=Path(tmp) / "state",
+                poll_interval_seconds=1,
+                kaban=KabanConfig(url=srv.base_url),
+            )
+            daemon = InletDaemon(cfg, inlets=[_PartialFailureInlet()])
+            try:
+                stats = daemon.run_once()
+                self.assertEqual(len(stats), 1)
+                self.assertEqual(stats[0].errors, 1)
+                self.assertEqual(stats[0].cards_created, 1)
+                self.assertFalse(stats[0].ok)
+                self.assertFalse(daemon.store.has("bad:card"))
+                self.assertTrue(daemon.store.has("good:card"))
+                cards = list(srv.state.cards["amy"].values())
+                self.assertEqual(len(cards), 1)
+                self.assertEqual(cards[0]["external_ref"], "good:card")
+                self.assertEqual(cards[0]["actor"], "agent:inlet")
+                run_row = daemon.store.get_status()["inlet_runs"][0]
+                self.assertEqual(run_row["last_status"], "error")
+                self.assertEqual(run_row["errors"], 1)
+                self.assertEqual(run_row["cards_created"], 1)
+            finally:
+                daemon.close()
 
 
 if __name__ == "__main__":

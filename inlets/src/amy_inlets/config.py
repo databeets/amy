@@ -77,7 +77,7 @@ class SecretError(Exception):
 @dataclass(frozen=True)
 class KabanConfig:
     url: str = "http://127.0.0.1:4180"
-    actor: str | None = "owner"
+    actor: str | None = "agent:inlet"
     token_env: str | None = None
     token_cmd: tuple[str, ...] = ()
     token_file: Path | None = None
@@ -114,8 +114,8 @@ class SlackRouteRule:
 
 
 DEFAULT_SLACK_ROUTES: tuple[SlackRouteRule, ...] = (
-    SlackRouteRule(pattern=r"^(architecture|rfcs)$", board="reviews", lane="brief"),
-    SlackRouteRule(pattern=r"^inc-", board="incidents", lane="synthesize"),
+    SlackRouteRule(pattern=r"^(architecture|rfcs)$", board="reviews", lane="inbox"),
+    SlackRouteRule(pattern=r"^inc-", board="incidents", lane="active"),
 )
 
 
@@ -135,11 +135,11 @@ class SlackConfig:
     lookback_hours: int = 24
     include_thread_replies: bool = True
     saved_board: str = "amy"
-    saved_lane: str | None = "triage"
+    saved_lane: str | None = "inbox"
     dm_board: str = "amy"
-    dm_lane: str | None = "triage"
+    dm_lane: str | None = "inbox"
     mention_board: str = "amy"
-    mention_lane: str | None = "triage"
+    mention_lane: str | None = "inbox"
     routes: tuple[SlackRouteRule, ...] = DEFAULT_SLACK_ROUTES
 
 
@@ -158,8 +158,9 @@ class GitHubConfig:
     watch_review_requests: bool = True
     watch_schema_changes: bool = True
     board: str = "reviews"
-    lane: str | None = "brief"
+    lane: str | None = "inbox"
     card_type: str = "duty:pr-review"
+    dedup_per_sha: bool = False
     max_prs_per_repo: int = 30
 
 
@@ -717,13 +718,13 @@ def _parse_slack(raw: Any) -> SlackConfig:
         saved_board=_str_val(sec.get("saved_board"), "slack.saved_board", "amy"),
         saved_lane=_str_or_none(sec.get("saved_lane"), "slack.saved_lane")
         if "saved_lane" in sec
-        else "triage",
+        else "inbox",
         dm_board=_str_val(sec.get("dm_board"), "slack.dm_board", "amy"),
-        dm_lane=_str_or_none(sec.get("dm_lane"), "slack.dm_lane") if "dm_lane" in sec else "triage",
+        dm_lane=_str_or_none(sec.get("dm_lane"), "slack.dm_lane") if "dm_lane" in sec else "inbox",
         mention_board=_str_val(sec.get("mention_board"), "slack.mention_board", "amy"),
         mention_lane=_str_or_none(sec.get("mention_lane"), "slack.mention_lane")
         if "mention_lane" in sec
-        else "triage",
+        else "inbox",
         routes=routes,
     )
 
@@ -748,6 +749,7 @@ def _parse_github(raw: Any) -> GitHubConfig:
             "board",
             "lane",
             "card_type",
+            "dedup_per_sha",
             "max_prs_per_repo",
         }
     )
@@ -778,8 +780,9 @@ def _parse_github(raw: Any) -> GitHubConfig:
             sec.get("watch_schema_changes"), "github.watch_schema_changes", True
         ),
         board=_str_val(sec.get("board"), "github.board", "reviews"),
-        lane=_str_or_none(sec.get("lane"), "github.lane") if "lane" in sec else "brief",
+        lane=_str_or_none(sec.get("lane"), "github.lane") if "lane" in sec else "inbox",
         card_type=_str_val(sec.get("card_type"), "github.card_type", "duty:pr-review"),
+        dedup_per_sha=_bool_val(sec.get("dedup_per_sha"), "github.dedup_per_sha", False),
         max_prs_per_repo=_int_val(sec.get("max_prs_per_repo"), "github.max_prs_per_repo", 30),
     )
 
@@ -916,7 +919,7 @@ def parse_config_dict(
         url=_str_val(kaban_raw.get("url"), "kaban.url", "http://127.0.0.1:4180").rstrip("/"),
         actor=_str_or_none(kaban_raw.get("actor"), "kaban.actor")
         if "actor" in kaban_raw
-        else "owner",
+        else "agent:inlet",
         token_env=_str_or_none(kaban_raw.get("token_env"), "kaban.token_env"),
         token_cmd=_str_tuple(kaban_raw.get("token_cmd"), "kaban.token_cmd"),
         token_file=token_file,

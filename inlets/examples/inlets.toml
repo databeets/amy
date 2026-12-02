@@ -13,7 +13,7 @@ log_level = "INFO"
 
 [kaban]
 url = "http://127.0.0.1:4180"
-actor = "owner"
+actor = "agent:inlet"
 # Optional bearer auth when Kaban actor identity is enabled:
 # token_env = "KABAN_TOKEN"
 # token_cmd = ["security", "find-generic-password", "-s", "kaban-inlets", "-w"]
@@ -38,7 +38,7 @@ cadence = "daily"
 weekdays_only = true
 at = "08:00"
 board = "amy"
-lane = "triage"
+lane = "inbox"
 type = "duty:morning"
 impact = 2
 urgency = 2
@@ -52,7 +52,7 @@ cadence = "daily"
 weekdays_only = true
 at = "17:30"
 board = "amy"
-lane = "triage"
+lane = "inbox"
 type = "duty:evening"
 impact = 2
 urgency = 1
@@ -66,7 +66,7 @@ cadence = "weekly"
 weekday = "fri"
 at = "15:00"
 board = "amy"
-lane = "triage"
+lane = "inbox"
 type = "duty:weekly-review"
 impact = 3
 urgency = 2
@@ -82,7 +82,7 @@ cadence = "weekly"
 weekday = "mon"
 at = "08:30"
 board = "amy"
-lane = "triage"
+lane = "inbox"
 type = "duty:project-watchdog"
 impact = 2
 urgency = 2
@@ -96,7 +96,9 @@ cadence = "monthly"
 day = 1
 at = "09:00"
 board = "incidents"
-lane = "audit"
+# Lands in the human `active` queue (compatible with actor = "agent:inlet";
+# set lane = "audit" with an owner actor to auto-start incident-audit).
+lane = "active"
 type = "duty:postmortem-mine"
 impact = 3
 urgency = 2
@@ -118,26 +120,28 @@ token_env = "SLACK_BOT_TOKEN"
 user_id = "" # Optional; auto-resolved via auth.test when empty
 poll_saved = true
 poll_dms = true
-channels = ["architecture", "rfcs", "inc-*"]
+# Opt-in channel watching (commented out by default to avoid noise):
+# channels = ["architecture", "rfcs", "inc-*"]
 lookback_hours = 24
 include_thread_replies = true
 
 saved_board = "amy"
-saved_lane = "triage"
+saved_lane = "inbox"
 dm_board = "amy"
-dm_lane = "triage"
+dm_lane = "inbox"
 mention_board = "amy"
-mention_lane = "triage"
+mention_lane = "inbox"
 
+# Optional channel-to-board routes (land in human queue lanes, not headless agent lanes):
 [[slack.routes]]
 pattern = "^(architecture|rfcs)$"
 board = "reviews"
-lane = "brief"
+lane = "inbox"
 
 [[slack.routes]]
 pattern = "^inc-"
 board = "incidents"
-lane = "synthesize"
+lane = "active"
 
 # ---------------------------------------------------------------------------
 # GitHub PR & Schema Radar
@@ -166,8 +170,9 @@ schema_globs = [
   "**/*.avsc",
 ]
 board = "reviews"
-lane = "brief"
+lane = "inbox"
 card_type = "duty:pr-review"
+dedup_per_sha = false # Set true to create a fresh card on each pushed commit SHA
 max_prs_per_repo = 30
 
 # ---------------------------------------------------------------------------

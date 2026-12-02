@@ -137,6 +137,128 @@ class KabanClientAndDedupTests(unittest.TestCase):
                 self.assertTrue(fresh_store.has(item2.external_ref))
                 self.assertEqual(len(client.list_cards("amy")), 2)
 
+    def test_publish_batch_isolates_per_card_refusals_and_continues(self) -> None:
+        state = FakeKabanState(
+            refused_refs={
+                "bad:400": (400, "invalid title or field"),
+                "bad:409": (409, "conflict on external_ref"),
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp, FakeKabanServer(state) as srv:
+            client = KabanClient(srv.base_url, actor="agent:inlet")
+            bad_400 = InletItem(
+                external_ref="bad:400",
+                board="amy",
+                lane="inbox",
+                title="Rejected 400 card",
+                body="Details",
+                inlet="slack",
+            )
+            good = InletItem(
+                external_ref="good:1",
+                board="amy",
+                lane="inbox",
+                title="Valid card",
+                body="Details",
+                inlet="slack",
+            )
+            bad_409 = InletItem(
+                external_ref="bad:409",
+                board="amy",
+                lane="inbox",
+                title="Rejected 409 card",
+                body="Details",
+                inlet="slack",
+            )
+            db_path = Path(tmp) / "dedup.db"
+            with DedupStore(db_path) as store:
+                pub = CardPublisher(client, store)
+
+                # First batch: [bad_400, good]
+                stats1 = pub.publish_batch("slack", [bad_400, good])
+                self.assertEqual(stats1.items_seen, 2)
+                self.assertEqual(stats1.cards_created, 1)
+                self.assertEqual(stats1.errors, 1)
+                self.assertFalse(stats1.ok)
+                self.assertIn("bad:400", stats1.error or "")
+                self.assertFalse(store.has("bad:400"))
+                self.assertTrue(store.has("good:1"))
+                self.assertEqual(len(client.list_cards("amy")), 1)
+
+                # Second batch: [bad_409, good] -> 409 isolated, good skipped via local dedup
+                stats2 = pub.publish_batch("slack", [bad_409, good])
+                self.assertEqual(stats2.items_seen, 2)
+                self.assertEqual(stats2.cards_created, 0)
+                self.assertEqual(stats2.cards_skipped_local, 1)
+                self.assertEqual(stats2.errors, 1)
+                self.assertFalse(store.has("bad:409"))
+
+                # Once server accepts bad:400 on a later poll, it publishes cleanly
+                state.refused_refs.pop("bad:400")
+                pub.reset_cache()
+                stats3 = pub.publish_batch("slack", [bad_400, good])
+                self.assertTrue(stats3.ok)
+                self.assertEqual(stats3.errors, 0)
+                self.assertEqual(stats3.cards_created, 1)
+                self.assertEqual(stats3.cards_skipped_local, 1)
+                self.assertTrue(store.has("bad:400"))
+                self.assertEqual(len(client.list_cards("amy")), 2)
+
+    def test_publish_batch_isolates_missing_board_and_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, FakeKabanServer() as srv:
+            client = KabanClient(srv.base_url, actor="agent:inlet")
+            bad_board = InletItem(
+                external_ref="missing:1",
+                board="nonexistent",
+                lane="inbox",
+                title="Missing board card",
+                inlet="slack",
+            )
+            good = InletItem(
+                external_ref="good:2",
+                board="amy",
+                lane="inbox",
+                title="Healthy card",
+                inlet="slack",
+            )
+            db_path = Path(tmp) / "dedup.db"
+            with DedupStore(db_path) as store:
+                pub = CardPublisher(client, store)
+                stats = pub.publish_batch("slack", [bad_board, good])
+                self.assertEqual(stats.errors, 1)
+                self.assertEqual(stats.cards_created, 1)
+                self.assertFalse(store.has("missing:1"))
+                self.assertTrue(store.has("good:2"))
+
+                # Simulate network timeout on a single create_card call
+                orig_create = client.create_card
+
+                def flaky_create(board: str, title: str, **kwargs: object) -> dict[str, object]:
+                    if kwargs.get("external_ref") == "timeout:1":
+                        raise TimeoutError("timed out")
+                    return orig_create(board, title, **kwargs)  # type: ignore[arg-type]
+
+                client.create_card = flaky_create  # type: ignore[method-assign]
+                timeout_item = InletItem(
+                    external_ref="timeout:1",
+                    board="amy",
+                    lane="inbox",
+                    title="Timeout card",
+                    inlet="slack",
+                )
+                good_after = InletItem(
+                    external_ref="good:3",
+                    board="amy",
+                    lane="inbox",
+                    title="Card after timeout",
+                    inlet="slack",
+                )
+                stats2 = pub.publish_batch("slack", [timeout_item, good_after])
+                self.assertEqual(stats2.errors, 1)
+                self.assertEqual(stats2.cards_created, 1)
+                self.assertFalse(store.has("timeout:1"))
+                self.assertTrue(store.has("good:3"))
+
 
 if __name__ == "__main__":
     unittest.main()

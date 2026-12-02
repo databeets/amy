@@ -37,8 +37,8 @@ Evaluate the signal against `goals.md` and `ownership.md`:
 Choose exactly one primary recommendation:
 - **`reply`**: Owner should send a brief direct response (and then close or wait).
 - **`delegate`**: Route to a specific owning team/tech lead from `ownership.md` (name them explicitly; if ownership is missing from `ownership.md`, flag `[TODO: Clarify owner]`).
-- **`park`**: Low leverage or Non-Goal; move to backlog/parked or archive with no further effort.
-- **`promote`**: Needs deeper structured work on another board — explicitly name the target board (`reviews`, `writing`, `incidents`, or `factory`) and the suggested card title/scope.
+- **`park`**: Low leverage or Non-Goal; recommend moving to `done` (close out) or `waiting` (defer) with no further effort.
+- **`promote`**: Needs deeper structured work on another board — explicitly name the target board (`reviews`, `writing`, `incidents`, `projects`, or `factory`) and the suggested card title/scope.
 
 ### Step 3: Draft a Concise Reply (When Applicable)
 If the recommended action is `reply` or `delegate` (or a polite decline for `park`), write a crisp, human-sounding draft (3–6 sentences max) clearly bannered with `DRAFT — DO NOT AUTO-SEND`. Never invent commitments, dates, or approvals the owner has not made.

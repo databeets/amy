@@ -133,7 +133,7 @@ def _cmd_status(config_path: str, *, as_json: bool) -> int:
                 f"  - {row['inlet']}: status={row['last_status']} "
                 f"at={row['last_run_at']} seen={row['items_seen']} "
                 f"created={row['cards_created']} skipped={row['cards_skipped']} "
-                f"total_created={row['total_created']}{err}"
+                f"errors={row['errors']} total_created={row['total_created']}{err}"
             )
     else:
         print("Last inlet runs: none recorded yet")

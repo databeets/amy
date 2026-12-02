@@ -323,9 +323,14 @@ class GitHubInlet:
             head_raw = pr.get("head")
             head_info = head_raw if isinstance(head_raw, dict) else {}
             head_sha = str(head_info.get("sha") or "")
-            if not head_sha:
+            if self.config.dedup_per_sha and not head_sha:
                 logger.warning("Skipping %s#%s without head sha", repo_full, number)
                 continue
+            external_ref = (
+                f"gh-pr:{repo_full}#{number}:{head_sha}"
+                if self.config.dedup_per_sha
+                else f"gh-pr:{repo_full}#{number}"
+            )
 
             pr_title = sanitize_single_line(str(pr.get("title") or f"PR #{number}"), max_len=140)
             tags: list[str] = []
@@ -347,7 +352,7 @@ class GitHubInlet:
 
             items.append(
                 InletItem(
-                    external_ref=f"gh-pr:{repo_full}#{number}:{head_sha}",
+                    external_ref=external_ref,
                     board=self.config.board,
                     lane=self.config.lane,
                     title=title,

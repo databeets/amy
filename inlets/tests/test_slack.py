@@ -159,21 +159,23 @@ class SlackTests(unittest.TestCase):
 
         self.assertEqual(len(by_ref), 5)
         self.assertEqual(by_ref["slack:C_GEN:1700000001.000100"].board, "amy")
-        self.assertEqual(by_ref["slack:C_GEN:1700000001.000100"].lane, "triage")
+        self.assertEqual(by_ref["slack:C_GEN:1700000001.000100"].lane, "inbox")
         self.assertEqual(
             by_ref["slack:C_GEN:1700000001.000100"].source,
             "https://slack.example.com/archives/C_GEN/p1700000001000100",
         )
         self.assertEqual(by_ref["slack:D_DM1:1700000002.000200"].board, "amy")
+        self.assertEqual(by_ref["slack:D_DM1:1700000002.000200"].lane, "inbox")
         self.assertNotIn("slack:D_DM1:1700000002.000300", by_ref)  # skipped self DM
         self.assertEqual(by_ref["slack:C_ARCH:1700000003.000100"].board, "reviews")
-        self.assertEqual(by_ref["slack:C_ARCH:1700000003.000100"].lane, "brief")
+        self.assertEqual(by_ref["slack:C_ARCH:1700000003.000100"].lane, "inbox")
         self.assertIn(
             "What about ordering guarantees?", by_ref["slack:C_ARCH:1700000003.000100"].body
         )
         self.assertEqual(by_ref["slack:C_INC:1700000004.000100"].board, "incidents")
-        self.assertEqual(by_ref["slack:C_INC:1700000004.000100"].lane, "synthesize")
+        self.assertEqual(by_ref["slack:C_INC:1700000004.000100"].lane, "active")
         self.assertEqual(by_ref["slack:C_GEN:1700000005.000100"].board, "amy")  # mention
+        self.assertEqual(by_ref["slack:C_GEN:1700000005.000100"].lane, "inbox")
         self.assertNotIn("slack:C_GEN:1700000005.000200", by_ref)  # unmentioned chatter ignored
 
         # Verify every Slack call was in the read-only allowlist
@@ -223,7 +225,7 @@ class SlackTests(unittest.TestCase):
         mention_items = handle_socket_event(mention_envelope, cfg)
         self.assertEqual(len(mention_items), 1)
         self.assertEqual(mention_items[0].board, "reviews")
-        self.assertEqual(mention_items[0].lane, "brief")
+        self.assertEqual(mention_items[0].lane, "inbox")
 
         dm_envelope = {
             "payload": {

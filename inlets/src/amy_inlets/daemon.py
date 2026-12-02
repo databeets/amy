@@ -204,21 +204,23 @@ class InletDaemon:
             inlet = slot.get()
             items = inlet.poll(now=now)
             stats = self.publisher.publish_batch(slot.name, items)
-            logger.info(
+            log_fn = logger.warning if stats.errors else logger.info
+            log_fn(
                 "Inlet %s finished: seen=%d created=%d skipped_local=%d "
-                "skipped_remote=%d dry_run_would_create=%d",
+                "skipped_remote=%d errors=%d dry_run_would_create=%d",
                 slot.name,
                 stats.items_seen,
                 stats.cards_created,
                 stats.cards_skipped_local,
                 stats.cards_skipped_remote,
+                stats.errors,
                 stats.dry_run_would_create,
             )
         except Exception as exc:
             logger.exception(
                 "Inlet %s failed (isolated; continuing other inlets): %s", slot.name, exc
             )
-            stats = InletRunStats(inlet=slot.name, error=f"{type(exc).__name__}: {exc}")
+            stats = InletRunStats(inlet=slot.name, errors=1, error=f"{type(exc).__name__}: {exc}")
 
         if not self.dry_run:
             try:

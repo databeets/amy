@@ -28,6 +28,8 @@ class ConfigTests(unittest.TestCase):
         example_path = Path(__file__).resolve().parents[1] / "examples" / "inlets.toml"
         cfg = load_config(example_path)
         self.assertEqual(cfg.kaban.url, "http://127.0.0.1:4180")
+        self.assertEqual(KabanConfig().actor, "agent:inlet")
+        self.assertEqual(cfg.kaban.actor, "agent:inlet")
         self.assertEqual(len(cfg.recurrence), 5)
         self.assertEqual(
             [r.id for r in cfg.recurrence],
@@ -39,10 +41,36 @@ class ConfigTests(unittest.TestCase):
                 "monthly-postmortem-mine",
             ],
         )
-        watchdog = next(r for r in cfg.recurrence if r.id == "weekly-project-watchdog")
-        self.assertEqual(watchdog.board, "amy")
-        self.assertEqual(watchdog.lane, "triage")
+        by_id = {r.id: r for r in cfg.recurrence}
+        for ritual_id in (
+            "daily-morning",
+            "daily-evening",
+            "weekly-review",
+            "weekly-project-watchdog",
+        ):
+            self.assertEqual(by_id[ritual_id].board, "amy")
+            self.assertEqual(by_id[ritual_id].lane, "inbox")
+        self.assertEqual(by_id["monthly-postmortem-mine"].board, "incidents")
+        self.assertEqual(by_id["monthly-postmortem-mine"].lane, "active")
+
+        self.assertEqual(SlackConfig().saved_lane, "inbox")
+        self.assertEqual(SlackConfig().dm_lane, "inbox")
+        self.assertEqual(SlackConfig().mention_lane, "inbox")
+        self.assertEqual(cfg.slack.channels, ())
+        self.assertEqual(cfg.slack.saved_lane, "inbox")
+        self.assertEqual(cfg.slack.dm_lane, "inbox")
+        self.assertEqual(cfg.slack.mention_lane, "inbox")
+        self.assertEqual(
+            [(r.board, r.lane) for r in cfg.slack.routes],
+            [("reviews", "inbox"), ("incidents", "active")],
+        )
+
+        self.assertEqual(GitHubConfig().lane, "inbox")
+        self.assertFalse(GitHubConfig().dedup_per_sha)
         self.assertEqual(GitHubConfig().card_type, "duty:pr-review")
+        self.assertEqual(cfg.github.board, "reviews")
+        self.assertEqual(cfg.github.lane, "inbox")
+        self.assertFalse(cfg.github.dedup_per_sha)
         self.assertEqual(cfg.github.card_type, "duty:pr-review")
         self.assertEqual(validate_config(cfg), [])
 
@@ -157,6 +185,18 @@ title = "Standup prep {date}"
             self.assertEqual(cfg.calendar.feeds[0], str((base / "local.ics").resolve()))
             self.assertEqual(len(cfg.recurrence), 1)
             self.assertEqual(cfg.recurrence[0].id, "standup")
+            self.assertEqual(cfg.kaban.actor, "agent:inlet")
+
+    def test_parses_github_dedup_per_sha_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "inlets.toml"
+            p.write_text(
+                '[github]\nenabled = true\nrepos = ["acme/core"]\nusername = "dev"\n'
+                "dedup_per_sha = true\n",
+                encoding="utf-8",
+            )
+            cfg = load_config(p)
+            self.assertTrue(cfg.github.dedup_per_sha)
 
     def test_yaml_config_gives_clear_error_when_pyyaml_absent_or_loads_when_present(self) -> None:
         import importlib.util

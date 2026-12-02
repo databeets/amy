@@ -29,7 +29,23 @@ reporter = "agent:amy-worker"
 workdir = "/path/to/org-brain"
 model = "claude-sonnet-4-6"
 effort = "medium"
-permission_mode = "plan"
+# Headless safety: `dontAsk` auto-approves only `allowed_tools` and denies everything else
+# without interactive prompts (unlike `plan`, which blocks `kaban` CLI calls).
+# Read/Glob/Grep + read-only git/date + `kaban` CLI keep Org Brain and repos read-only
+# while allowing Kaban card inspection, comments, and `kaban run report`.
+# Add "Edit", "Write" only if you intentionally allow mutating Org Brain files directly.
+permission_mode = "dontAsk"
+allowed_tools = [
+  "Read",
+  "Glob",
+  "Grep",
+  "Bash(kaban *)",
+  "Bash(date *)",
+  "Bash(git status)",
+  "Bash(git log *)",
+  "Bash(git show *)",
+  "Bash(git diff *)",
+]
 max_budget_usd = 2.0
 worktree = false
 timeout = 1800
@@ -43,7 +59,18 @@ reporter = "agent:context-analyst"
 workdir = "/path/to/org-brain"
 model = "claude-opus-4-6"
 effort = "high"
-permission_mode = "plan"
+permission_mode = "dontAsk"
+allowed_tools = [
+  "Read",
+  "Glob",
+  "Grep",
+  "Bash(kaban *)",
+  "Bash(date *)",
+  "Bash(git status)",
+  "Bash(git log *)",
+  "Bash(git show *)",
+  "Bash(git diff *)",
+]
 max_budget_usd = 5.0
 worktree = false
 timeout = 3600

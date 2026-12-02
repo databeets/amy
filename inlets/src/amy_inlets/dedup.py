@@ -9,7 +9,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from amy_inlets.kaban_client import KabanClient, KabanUnreachableError
+from amy_inlets.kaban_client import KabanClient, KabanError, KabanUnreachableError
 from amy_inlets.models import InletItem, InletRunStats, sanitize_body, sanitize_single_line
 
 logger = logging.getLogger(__name__)
@@ -72,10 +72,19 @@ class DedupStore:
                     items_seen INTEGER NOT NULL DEFAULT 0,
                     cards_created INTEGER NOT NULL DEFAULT 0,
                     cards_skipped INTEGER NOT NULL DEFAULT 0,
+                    errors INTEGER NOT NULL DEFAULT 0,
                     total_created INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
+            cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(inlet_runs)").fetchall()
+            }
+            if "errors" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE inlet_runs ADD COLUMN errors INTEGER NOT NULL DEFAULT 0"
+                )
 
     def close(self) -> None:
         if self._conn is not None:
@@ -157,9 +166,9 @@ class DedupStore:
                 """
                 INSERT INTO inlet_runs (
                     inlet, last_run_at, last_status, last_error,
-                    items_seen, cards_created, cards_skipped, total_created
+                    items_seen, cards_created, cards_skipped, errors, total_created
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(inlet) DO UPDATE SET
                     last_run_at = excluded.last_run_at,
                     last_status = excluded.last_status,
@@ -167,6 +176,7 @@ class DedupStore:
                     items_seen = excluded.items_seen,
                     cards_created = excluded.cards_created,
                     cards_skipped = excluded.cards_skipped,
+                    errors = excluded.errors,
                     total_created = inlet_runs.total_created + excluded.cards_created
                 """,
                 (
@@ -177,6 +187,7 @@ class DedupStore:
                     stats.items_seen,
                     stats.cards_created,
                     skipped,
+                    stats.errors,
                     stats.cards_created,
                 ),
             )
@@ -215,6 +226,7 @@ class DedupStore:
                 "items_seen": row["items_seen"],
                 "cards_created": row["cards_created"],
                 "cards_skipped": row["cards_skipped"],
+                "errors": row["errors"],
                 "total_created": row["total_created"],
             }
             for row in self._conn.execute("SELECT * FROM inlet_runs ORDER BY inlet")
@@ -275,6 +287,8 @@ class CardPublisher:
         skipped_local = 0
         skipped_remote = 0
         would_create = 0
+        errors = 0
+        error_messages: list[str] = []
 
         for item in items:
             if not item.external_ref:
@@ -288,74 +302,88 @@ class CardPublisher:
                 logger.debug("Local dedup skip: %s", item.external_ref)
                 continue
 
-            remote_refs = self._remote_refs_for_board(item.board)
-            existing = remote_refs.get(item.external_ref)
-            if existing is not None:
-                skipped_remote += 1
-                logger.info(
-                    "Remote dedup skip (%s): %s already exists as %s on board %s",
-                    inlet_name,
-                    item.external_ref,
-                    existing.get("id"),
-                    item.board,
-                )
-                if not self.dry_run:
-                    self.store.record(
-                        item.external_ref,
-                        item.board,
-                        str(existing["id"]) if existing.get("id") else None,
+            try:
+                remote_refs = self._remote_refs_for_board(item.board)
+                existing = remote_refs.get(item.external_ref)
+                if existing is not None:
+                    skipped_remote += 1
+                    logger.info(
+                        "Remote dedup skip (%s): %s already exists as %s on board %s",
                         inlet_name,
-                        sanitize_single_line(item.title),
+                        item.external_ref,
+                        existing.get("id"),
+                        item.board,
                     )
-                continue
+                    if not self.dry_run:
+                        self.store.record(
+                            item.external_ref,
+                            item.board,
+                            str(existing["id"]) if existing.get("id") else None,
+                            inlet_name,
+                            sanitize_single_line(item.title),
+                        )
+                    continue
 
-            title = sanitize_single_line(item.title)
-            body = sanitize_body(item.body)
-            source = (
-                sanitize_single_line(item.source, max_len=2048, fallback="")
-                if item.source
-                else None
-            )
-            if source == "":
-                source = None
+                title = sanitize_single_line(item.title)
+                body = sanitize_body(item.body)
+                source = (
+                    sanitize_single_line(item.source, max_len=2048, fallback="")
+                    if item.source
+                    else None
+                )
+                if source == "":
+                    source = None
 
-            if self.dry_run:
-                would_create += 1
-                logger.info(
-                    "[DRY-RUN] Would create card board=%s lane=%s type=%s "
-                    "external_ref=%s due_date=%s title=%r",
+                if self.dry_run:
+                    would_create += 1
+                    logger.info(
+                        "[DRY-RUN] Would create card board=%s lane=%s type=%s "
+                        "external_ref=%s due_date=%s title=%r",
+                        item.board,
+                        item.lane or "<start>",
+                        item.type or "<default>",
+                        item.external_ref,
+                        item.due_date or "-",
+                        title,
+                    )
+                    # Keep remote cache updated in memory so duplicates within the same dry-run
+                    # batch are also caught cleanly.
+                    remote_refs[item.external_ref] = {
+                        "id": "dry-run",
+                        "external_ref": item.external_ref,
+                    }
+                    continue
+
+                card = self.client.create_card(
+                    item.board,
+                    title,
+                    body=body,
+                    lane=item.lane,
+                    type=item.type,
+                    goal=item.goal,
+                    impact=item.impact,
+                    urgency=item.urgency,
+                    source=source,
+                    repo=item.repo,
+                    change=item.change,
+                    external_ref=item.external_ref,
+                    start_date=item.start_date,
+                    due_date=item.due_date,
+                    parent_id=item.parent_id,
+                )
+            except (KabanError, TimeoutError, OSError) as exc:
+                errors += 1
+                error_messages.append(f"{item.external_ref}: {exc}")
+                logger.warning(
+                    "Failed to publish card for %s (board=%s lane=%s external_ref=%s): %s",
+                    inlet_name,
                     item.board,
                     item.lane or "<start>",
-                    item.type or "<default>",
                     item.external_ref,
-                    item.due_date or "-",
-                    title,
+                    exc,
                 )
-                # Keep remote cache updated in memory so duplicates within the same dry-run batch
-                # are also caught cleanly.
-                remote_refs[item.external_ref] = {
-                    "id": "dry-run",
-                    "external_ref": item.external_ref,
-                }
                 continue
 
-            card = self.client.create_card(
-                item.board,
-                title,
-                body=body,
-                lane=item.lane,
-                type=item.type,
-                goal=item.goal,
-                impact=item.impact,
-                urgency=item.urgency,
-                source=source,
-                repo=item.repo,
-                change=item.change,
-                external_ref=item.external_ref,
-                start_date=item.start_date,
-                due_date=item.due_date,
-                parent_id=item.parent_id,
-            )
             remote_refs[item.external_ref] = card
             self.store.record(
                 item.external_ref,
@@ -373,6 +401,13 @@ class CardPublisher:
                 item.external_ref,
             )
 
+        summary_error: str | None = None
+        if errors > 0:
+            preview = "; ".join(error_messages[:3])
+            if len(error_messages) > 3:
+                preview += f" (+{len(error_messages) - 3} more)"
+            summary_error = f"{errors} card(s) failed: {preview}"
+
         return InletRunStats(
             inlet=inlet_name,
             items_seen=len(items),
@@ -380,4 +415,6 @@ class CardPublisher:
             cards_skipped_local=skipped_local,
             cards_skipped_remote=skipped_remote,
             dry_run_would_create=would_create,
+            errors=errors,
+            error=summary_error,
         )

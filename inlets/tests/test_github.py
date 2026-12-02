@@ -116,7 +116,7 @@ class GitHubTests(unittest.TestCase):
             ["schema.avsc", "api/service.graphql"],
         )
 
-    def test_pr_filtering_schema_radar_and_head_sha_ref(self) -> None:
+    def test_pr_filtering_schema_radar_and_stable_pr_dedup_default(self) -> None:
         transport = _FakeGitHubTransport(sha_pr_10="commit111")
         cfg = GitHubConfig(
             enabled=True,
@@ -139,23 +139,52 @@ class GitHubTests(unittest.TestCase):
         self.assertEqual(
             set(refs.keys()),
             {
-                "gh-pr:acme/core#10:commit111",
-                "gh-pr:acme/core#12:sha12a",
+                "gh-pr:acme/core#10",
+                "gh-pr:acme/core#12",
             },
         )
-        pr10 = refs["gh-pr:acme/core#10:commit111"]
+        pr10 = refs["gh-pr:acme/core#10"]
         self.assertEqual(pr10.board, "reviews")
-        self.assertEqual(pr10.lane, "brief")
+        self.assertEqual(pr10.lane, "inbox")
         self.assertEqual(pr10.type, "duty:pr-review")
         self.assertEqual(pr10.source, "https://github.example.com/acme/core/pull/10")
         self.assertIn("api/openapi-v2.yaml", pr10.body)
         self.assertIn("+43/-10", pr10.body)
 
-        pr12 = refs["gh-pr:acme/core#12:sha12a"]
+        pr12 = refs["gh-pr:acme/core#12"]
         self.assertIn("services/billing/migrations/2026/001_ledger.sql", pr12.body)
         self.assertIn("proto/ledger.proto", pr12.body)
 
-        # New commit updates head_sha -> produces new external_ref
+        # New commit with dedup_per_sha=False keeps the same external_ref (no push spam)
+        transport.sha_pr_10 = "commit222"
+        items2 = inlet.poll()
+        self.assertTrue(any(i.external_ref == "gh-pr:acme/core#10" for i in items2))
+
+    def test_pr_dedup_per_sha_opt_in(self) -> None:
+        transport = _FakeGitHubTransport(sha_pr_10="commit111")
+        cfg = GitHubConfig(
+            enabled=True,
+            api_base_url="https://github.example.com/api/v3",
+            username="staffeng",
+            repos=("acme/core",),
+            dedup_per_sha=True,
+        )
+        client = GitHubClient(
+            api_base_url=cfg.api_base_url,
+            token="ghp_test",
+            getter=transport,
+        )
+        inlet = GitHubInlet(cfg, client=client)
+
+        items = inlet.poll()
+        self.assertEqual(
+            {i.external_ref for i in items},
+            {
+                "gh-pr:acme/core#10:commit111",
+                "gh-pr:acme/core#12:sha12a",
+            },
+        )
+
         transport.sha_pr_10 = "commit222"
         items2 = inlet.poll()
         self.assertTrue(any(i.external_ref == "gh-pr:acme/core#10:commit222" for i in items2))
@@ -203,7 +232,7 @@ class GitHubTests(unittest.TestCase):
         client = GitHubClient(api_base_url=cfg.api_base_url, use_gh_cli=True, gh_runner=fake_gh)
         items = GitHubInlet(cfg, client=client).poll()
         self.assertEqual(len(items), 1)
-        self.assertEqual(items[0].external_ref, "gh-pr:org/svc#7:abc777")
+        self.assertEqual(items[0].external_ref, "gh-pr:org/svc#7")
         self.assertIn("--hostname", captured_cmds[0])
         self.assertIn("github.example.com", captured_cmds[0])
 

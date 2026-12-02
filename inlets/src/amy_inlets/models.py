@@ -82,8 +82,9 @@ class InletRunStats:
     cards_skipped_local: int = 0
     cards_skipped_remote: int = 0
     dry_run_would_create: int = 0
+    errors: int = 0
     error: str | None = None
 
     @property
     def ok(self) -> bool:
-        return self.error is None
+        return self.error is None and self.errors == 0
