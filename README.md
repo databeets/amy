@@ -4,13 +4,13 @@ Amy is the starter kit for a **Chief of Staff & Work/Context Factory** built on 
 
 Where Kaban is the passive system of record (boards, lanes, cards, comments, runs, overview) and `kaban-dispatcher` runs headless agents when cards enter `agent` lanes, **Amy** provides the cognitive layer for Principal and Staff engineering work:
 
-1. **Org Brain starter template (`org-brain-template/`)** — a clean, version-controlled Markdown knowledge base (`AGENTS.md`, `goals.md`, `ownership.md`, architecture standards, topology map, ADRs, postmortems, and daily ritual logs) that grounds every agent run in your engineering judgment and organizational reality.
-2. **11 portable Agent Skills (`skills/<name>/SKILL.md`)** — standard open Agent Skills compatible with OpenCode, Claude Code, Antigravity, and Pi, plus `scripts/install-skills.sh` to install them into `kaban-dispatcher`'s flat `<skills_dir>/<name>.md` layout or `.agents/skills/` for interactive rituals.
+1. **Org Brain starter template (`org-brain-template/`)** — a clean, version-controlled Markdown knowledge base (`AGENTS.md`, `goals.md`, `ownership.md`, architecture standards, topology map, ADRs, postmortems, project timelines, and daily ritual logs) that grounds every agent run in your engineering judgment and organizational reality.
+2. **13 portable Agent Skills (`skills/<name>/SKILL.md`)** — standard open Agent Skills compatible with OpenCode, Claude Code, Antigravity, and Pi, plus `scripts/install-skills.sh` to install them into `kaban-dispatcher`'s flat `<skills_dir>/<name>.md` layout or `.agents/skills/` for interactive rituals.
 3. **Dispatcher & board bootstrap examples (`examples/`)** — ready-to-adapt `kaban-dispatcher` configs for OpenCode and Claude Code plus a one-command board bootstrap script.
 
 ## Architecture
 
-Amy organizes executive and Staff engineering workflows across four Kaban boards (alongside an optional `factory` board for code delivery):
+Amy organizes executive and Staff engineering workflows across five Kaban boards (alongside an optional `factory` board for code delivery):
 
 | Board | Purpose | Automated `agent` lanes | Skills |
 | --- | --- | --- | --- |
@@ -18,6 +18,7 @@ Amy organizes executive and Staff engineering workflows across four Kaban boards
 | `reviews` | RFC, design doc, and PR reviews with Socratic coaching | `brief`, `critique` | `review-brief`, `review-critique` |
 | `writing` | From raw brain-dump to red-teamed RFC/ADR and multi-altitude comms | `scaffold`, `red-team`, `translate` | `writing-scaffold`, `writing-redteam`, `writing-translate` |
 | `incidents` | Live incident synthesis, postmortem mining, and runbook drift audits | `synthesize`, `audit` | `incident-timeline`, `incident-audit` |
+| `projects` | Multi-milestone project planning, dependency DAGs, Gantt timelines, and health check-ins | `plan`, `check-in` | `project-plan`, `project-check` |
 
 **Core safety contract**:
 - Kaban owns state; `kaban-dispatcher` moves cards on run outcomes; background agents **never** move their own cards.
@@ -38,7 +39,7 @@ git init -b main
 
 Fill in `AGENTS.md` (your architectural taste), `goals.md` (current quarter's top 3–5 goals), and `ownership.md` (teams, domains, services, on-call rotations).
 
-### 2. Bootstrap the four Kaban boards
+### 2. Bootstrap the five Kaban boards
 
 Start `kaban-server` (defaulting here to `http://127.0.0.1:4180`) and run:
 
@@ -46,7 +47,7 @@ Start `kaban-server` (defaulting here to `http://127.0.0.1:4180`) and run:
 KABAN_URL=http://127.0.0.1:4180 KABAN_ACTOR=owner ./examples/bootstrap-boards.sh
 ```
 
-This creates the `amy`, `reviews`, `writing`, and `incidents` boards from Kaban's built-in workflow examples.
+This creates the `amy`, `reviews`, `writing`, `incidents`, and `projects` boards from Kaban's built-in workflow examples.
 
 ### 3. Install the skills
 
@@ -98,6 +99,7 @@ Open your preferred coding/agent harness (OpenCode, Claude Code, Antigravity, or
 │   ├── adrs/0000-template.md
 │   ├── daily/README.md
 │   ├── postmortems/README.md
+│   ├── projects/README.md
 │   ├── standards/architecture-checklist.md
 │   └── topology/README.md
 ├── skills/
@@ -111,7 +113,9 @@ Open your preferred coding/agent harness (OpenCode, Claude Code, Antigravity, or
 │   ├── writing-redteam/SKILL.md
 │   ├── writing-translate/SKILL.md
 │   ├── incident-timeline/SKILL.md
-│   └── incident-audit/SKILL.md
+│   ├── incident-audit/SKILL.md
+│   ├── project-plan/SKILL.md
+│   └── project-check/SKILL.md
 ├── examples/
 │   ├── bootstrap-boards.sh
 │   ├── kaban-dispatcher.claude.toml

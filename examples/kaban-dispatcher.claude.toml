@@ -11,7 +11,7 @@
 #        kaban-dispatcher --config kaban-dispatcher.toml
 
 actor = "dispatcher"
-boards = ["amy", "reviews", "writing", "incidents"]
+boards = ["amy", "reviews", "writing", "incidents", "projects"]
 state_dir = "state"
 skills_dir = "skills"
 max_runs = 4
