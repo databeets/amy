@@ -11,6 +11,7 @@ SRC_SKILLS_DIR="$REPO_ROOT/skills"
 DISPATCHER_DIR=""
 AGENTS_DIR=""
 USE_SYMLINK=0
+DRY_RUN=0
 
 usage() {
   cat <<'EOF'
@@ -23,6 +24,7 @@ Options:
   --agents-dir DIR       Install nested <DIR>/<name>/SKILL.md for interactive harnesses
                          (for example: /path/to/org-brain/.agents/skills)
   --symlink              Create symlinks instead of copying files
+  --dry-run              Print actions without modifying target directories
   -h, --help             Show this help message
 
 Examples:
@@ -55,6 +57,10 @@ while [ "$#" -gt 0 ]; do
       USE_SYMLINK=1
       shift
       ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -68,9 +74,11 @@ while [ "$#" -gt 0 ]; do
 done
 
 if [ -z "$DISPATCHER_DIR" ] && [ -z "$AGENTS_DIR" ]; then
-  printf 'error: specify at least one of --dispatcher-dir or --agents-dir\n' >&2
-  usage >&2
-  exit 2
+  if [ "$DRY_RUN" -eq 0 ]; then
+    printf 'error: specify at least one of --dispatcher-dir or --agents-dir\n' >&2
+    usage >&2
+    exit 2
+  fi
 fi
 
 if [ ! -d "$SRC_SKILLS_DIR" ]; then
@@ -81,6 +89,14 @@ fi
 install_file() {
   src=$1
   dst=$2
+  if [ "$DRY_RUN" -eq 1 ]; then
+    if [ "$USE_SYMLINK" -eq 1 ]; then
+      printf '[dry-run] ln -s %s -> %s\n' "$src" "$dst"
+    else
+      printf '[dry-run] cp %s -> %s\n' "$src" "$dst"
+    fi
+    return 0
+  fi
   rm -f "$dst"
   if [ "$USE_SYMLINK" -eq 1 ]; then
     ln -s "$src" "$dst"
@@ -89,12 +105,14 @@ install_file() {
   fi
 }
 
-if [ -n "$DISPATCHER_DIR" ]; then
-  mkdir -p "$DISPATCHER_DIR"
-fi
+if [ "$DRY_RUN" -eq 0 ]; then
+  if [ -n "$DISPATCHER_DIR" ]; then
+    mkdir -p "$DISPATCHER_DIR"
+  fi
 
-if [ -n "$AGENTS_DIR" ]; then
-  mkdir -p "$AGENTS_DIR"
+  if [ -n "$AGENTS_DIR" ]; then
+    mkdir -p "$AGENTS_DIR"
+  fi
 fi
 
 count=0
@@ -109,8 +127,14 @@ for skill_dir in "$SRC_SKILLS_DIR"/*; do
   fi
 
   if [ -n "$AGENTS_DIR" ]; then
-    mkdir -p "$AGENTS_DIR/$skill_name"
+    if [ "$DRY_RUN" -eq 0 ]; then
+      mkdir -p "$AGENTS_DIR/$skill_name"
+    fi
     install_file "$skill_file" "$AGENTS_DIR/$skill_name/SKILL.md"
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ] && [ -z "$DISPATCHER_DIR" ] && [ -z "$AGENTS_DIR" ]; then
+    printf '[dry-run] skill: %s (%s)\n' "$skill_name" "$skill_file"
   fi
 
   count=$((count + 1))
@@ -125,9 +149,14 @@ mode="copied"
 if [ "$USE_SYMLINK" -eq 1 ]; then
   mode="symlinked"
 fi
+if [ "$DRY_RUN" -eq 1 ]; then
+  mode="dry-run ($mode)"
+fi
 
 if [ -n "$DISPATCHER_DIR" ]; then
   printf 'Installed (%s) %d skills -> %s/<name>.md\n' "$mode" "$count" "$DISPATCHER_DIR"
+elif [ "$DRY_RUN" -eq 1 ] && [ -z "$AGENTS_DIR" ]; then
+  printf 'Dry-run verified %d skills under %s\n' "$count" "$SRC_SKILLS_DIR"
 fi
 if [ -n "$AGENTS_DIR" ]; then
   printf 'Installed (%s) %d skills -> %s/<name>/SKILL.md\n' "$mode" "$count" "$AGENTS_DIR"
