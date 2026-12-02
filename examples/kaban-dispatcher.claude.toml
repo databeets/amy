@@ -1,0 +1,51 @@
+# Example kaban-dispatcher configuration for Amy + Work/Context Factory (Claude Code adapter).
+#
+# Usage:
+#   1. Copy this file into your dispatcher directory and tighten permissions:
+#        chmod 600 kaban-dispatcher.toml
+#   2. Install skills into skills_dir using scripts/install-skills.sh:
+#        ./scripts/install-skills.sh --dispatcher-dir /path/to/dispatcher/skills
+#   3. Replace workdir ("/path/to/org-brain") and adjust models/budgets below.
+#   4. Validate and run:
+#        kaban-dispatcher --config kaban-dispatcher.toml --check
+#        kaban-dispatcher --config kaban-dispatcher.toml
+
+actor = "dispatcher"
+boards = ["amy", "reviews", "writing", "incidents"]
+state_dir = "state"
+skills_dir = "skills"
+max_runs = 4
+log_file = "dispatcher.log"
+
+[server]
+url = "http://127.0.0.1:4180"
+# Enable when Kaban server identity is turned on (keep token files chmod 600):
+# token_file = "dispatcher.token"
+
+[profiles.amy-worker]
+adapter = "claude"
+reporter = "agent:amy-worker"
+# reporter_token_file = "amy-worker.token"
+workdir = "/path/to/org-brain"
+model = "claude-sonnet-4-6"
+effort = "medium"
+permission_mode = "plan"
+max_budget_usd = 2.0
+worktree = false
+timeout = 1800
+max_parallel = 2
+default_eta_seconds = 120
+
+[profiles.context-analyst]
+adapter = "claude"
+reporter = "agent:context-analyst"
+# reporter_token_file = "context-analyst.token"
+workdir = "/path/to/org-brain"
+model = "claude-opus-4-6"
+effort = "high"
+permission_mode = "plan"
+max_budget_usd = 5.0
+worktree = false
+timeout = 3600
+max_parallel = 2
+default_eta_seconds = 240
