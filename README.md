@@ -163,10 +163,10 @@ Open your preferred coding/agent harness (OpenCode, Claude Code, Antigravity, or
     └── install-skills.sh
 ```
 
-## Roadmap
+## Companion Releases
 
-- **Thin Amy macOS client (Wave 3)**: menu-bar and hotkey companion focused on quick capture, morning/evening ritual triggers, and one-click triage approvals backed by Kaban's HTTP API and event stream.
-- **Kaban dates & hierarchy (Wave 3)**: native `start_date`, `due_date`, and `parent_id` fields in `databeets/kaban` (already supported forward-compatibly by `amy-inlets`).
+- **Thin Amy macOS client ([`databeets/amy-mac`](https://github.com/databeets/amy-mac) `v0.1.0`)**: menu-bar and hotkey companion for quick capture, morning/evening ritual triggers, and one-click triage approvals backed by Kaban's HTTP API and event stream.
+- **Kaban dates, hierarchy & Timeline/Gantt ([`databeets/kaban`](https://github.com/databeets/kaban) `v0.2.0`)**: native `start_date`, `due_date`, and `parent_id` card fields plus Timeline/Gantt views in Kaban, supported end-to-end by `amy-inlets` and the `projects` workflows.
 
 ## License
 

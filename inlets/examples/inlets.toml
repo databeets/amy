@@ -193,7 +193,7 @@ skip_solo = true
 attendee_emails = [] # e.g. ["engineer@example.com"]
 ignore_title_patterns = ["Focus*", "Lunch*", "OOO*", "Out of Office*", "Blocked*"]
 board = "amy"
-lane = "triage"
+lane = "inbox"
 
 # ---------------------------------------------------------------------------
 # Read-Only IMAP Email Inlet
@@ -213,4 +213,4 @@ search_criteria = "FLAGGED"
 max_messages = 25
 lookback_days = 14
 board = "amy"
-lane = "triage"
+lane = "inbox"

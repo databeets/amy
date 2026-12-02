@@ -18,6 +18,7 @@ from amy_inlets.config import (
     SlackConfig,
     SlackRouteRule,
     load_config,
+    parse_config_dict,
     resolve_secret,
     validate_config,
 )
@@ -72,7 +73,47 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.github.lane, "inbox")
         self.assertFalse(cfg.github.dedup_per_sha)
         self.assertEqual(cfg.github.card_type, "duty:pr-review")
+
+        self.assertEqual(CalendarConfig().lane, "inbox")
+        self.assertEqual(cfg.calendar.board, "amy")
+        self.assertEqual(cfg.calendar.lane, "inbox")
+
+        self.assertEqual(EmailConfig().lane, "inbox")
+        self.assertEqual(cfg.email.board, "amy")
+        self.assertEqual(cfg.email.lane, "inbox")
         self.assertEqual(validate_config(cfg), [])
+
+    def test_all_inlets_default_to_human_queue_lanes(self) -> None:
+        human_lanes = {"inbox", "active"}
+        example_path = Path(__file__).resolve().parents[1] / "examples" / "inlets.toml"
+        example_cfg = load_config(example_path)
+        parsed_empty = parse_config_dict({})
+
+        # Scheduler: example rules use human queue lanes; minimal rule uses board default (None)
+        self.assertIsNone(RecurrenceRule(id="r1", cadence="daily", title="Daily").lane)
+        for rule in example_cfg.recurrence:
+            self.assertIn(rule.lane, human_lanes)
+            self.assertNotEqual(rule.lane, "triage")
+
+        # Slack: saved/DM/mention and default channel routes land in human queue lanes
+        for slack_cfg in (SlackConfig(), parsed_empty.slack, example_cfg.slack):
+            self.assertEqual(slack_cfg.saved_lane, "inbox")
+            self.assertEqual(slack_cfg.dm_lane, "inbox")
+            self.assertEqual(slack_cfg.mention_lane, "inbox")
+            for route in slack_cfg.routes:
+                self.assertIn(route.lane, human_lanes)
+                self.assertNotEqual(route.lane, "triage")
+
+        # GitHub, Calendar, Email: dataclass defaults, empty-dict parse, and example config
+        for gh_cfg in (GitHubConfig(), parsed_empty.github, example_cfg.github):
+            self.assertEqual(gh_cfg.lane, "inbox")
+            self.assertNotEqual(gh_cfg.lane, "triage")
+        for cal_cfg in (CalendarConfig(), parsed_empty.calendar, example_cfg.calendar):
+            self.assertEqual(cal_cfg.lane, "inbox")
+            self.assertNotEqual(cal_cfg.lane, "triage")
+        for email_cfg in (EmailConfig(), parsed_empty.email, example_cfg.email):
+            self.assertEqual(email_cfg.lane, "inbox")
+            self.assertNotEqual(email_cfg.lane, "triage")
 
     def test_rejects_plaintext_secrets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

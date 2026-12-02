@@ -25,8 +25,8 @@
 | `scheduler` | Declarative TOML rules (`daily`, `weekly`, `monthly`, `interval_minutes`) | `amy` (`inbox`), `incidents` (`active`) (configurable) | `recur:<rule_id>:<YYYY-MM-DD\|YYYY-Www\|YYYY-MM>` |
 | `slack` | Read-only Web API (`stars.list`, DMs, mentions, opt-in channels) + Socket Mode normalizer | `amy` (`inbox`), `reviews` (`inbox`), `incidents` (`active`) | `slack:<channel_id>:<ts>` |
 | `github` | REST API (or `gh api`) for review requests + schema/interface file radar | `reviews` (`inbox`, `type = "duty:pr-review"`) | `gh-pr:<owner>/<repo>#<number>` *(or `:<head_sha>` with `dedup_per_sha = true`)* |
-| `calendar` | Read-only ICS URLs or local `.ics` files (RFC 5545 parser) | `amy` (`triage`, with `due_date`) | `cal:<uid>:<YYYY-MM-DD>` |
-| `email` | Read-only IMAP (`readonly=True`, `BODY.PEEK[]`) | `amy` (`triage`) | `mail:<normalized-message-id>` |
+| `calendar` | Read-only ICS URLs or local `.ics` files (RFC 5545 parser) | `amy` (`inbox`, with `due_date`) | `cal:<uid>:<YYYY-MM-DD>` |
+| `email` | Read-only IMAP (`readonly=True`, `BODY.PEEK[]`) | `amy` (`inbox`) | `mail:<normalized-message-id>` |
 
 ## Quick Start
 

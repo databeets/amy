@@ -185,7 +185,7 @@ class CalendarConfig:
         "Blocked*",
     )
     board: str = "amy"
-    lane: str | None = "triage"
+    lane: str | None = "inbox"
 
 
 @dataclass(frozen=True)
@@ -204,7 +204,7 @@ class EmailConfig:
     max_messages: int = 25
     lookback_days: int = 14
     board: str = "amy"
-    lane: str | None = "triage"
+    lane: str | None = "inbox"
 
 
 @dataclass(frozen=True)
@@ -830,7 +830,7 @@ def _parse_calendar(raw: Any, base_dir: Path | None) -> CalendarConfig:
             sec.get("ignore_title_patterns"), "calendar.ignore_title_patterns", default_ignores
         ),
         board=_str_val(sec.get("board"), "calendar.board", "amy"),
-        lane=_str_or_none(sec.get("lane"), "calendar.lane") if "lane" in sec else "triage",
+        lane=_str_or_none(sec.get("lane"), "calendar.lane") if "lane" in sec else "inbox",
     )
 
 
@@ -874,7 +874,7 @@ def _parse_email(raw: Any) -> EmailConfig:
         max_messages=_int_val(sec.get("max_messages"), "email.max_messages", 25),
         lookback_days=_int_val(sec.get("lookback_days"), "email.lookback_days", 14),
         board=_str_val(sec.get("board"), "email.board", "amy"),
-        lane=_str_or_none(sec.get("lane"), "email.lane") if "lane" in sec else "triage",
+        lane=_str_or_none(sec.get("lane"), "email.lane") if "lane" in sec else "inbox",
     )
 
 

@@ -114,7 +114,7 @@ class EmailTests(unittest.TestCase):
         self.assertIn("mail:budget-123@mail.example.com", by_ref)
         plain_card = by_ref["mail:budget-123@mail.example.com"]
         self.assertEqual(plain_card.board, "amy")
-        self.assertEqual(plain_card.lane, "triage")
+        self.assertEqual(plain_card.lane, "inbox")
         self.assertIn("Action needed: Q1 budget sign-off", plain_card.title)
         self.assertIn("Alice Türing", plain_card.body)
         self.assertIn("Please approve the Q1 compute budget by Thursday.", plain_card.body)

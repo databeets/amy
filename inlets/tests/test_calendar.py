@@ -116,7 +116,7 @@ class CalendarTests(unittest.TestCase):
             )
             arch_item = refs["cal:evt-arch-01@example.com:2026-12-02"]
             self.assertEqual(arch_item.board, "amy")
-            self.assertEqual(arch_item.lane, "triage")
+            self.assertEqual(arch_item.lane, "inbox")
             self.assertEqual(arch_item.due_date, "2026-12-02")
             self.assertEqual(arch_item.source, "https://meet.example.com/arch-01")
             self.assertIn("Review sharding plan", arch_item.body)
