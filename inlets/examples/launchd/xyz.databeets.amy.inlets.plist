@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS LaunchAgent template for amy-inlets.
+  Replace all /path/to/... placeholders and copy to:
+    ~/Library/LaunchAgents/xyz.databeets.amy.inlets.plist
+  Load with:
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/xyz.databeets.amy.inlets.plist
+-->
+<plist version="1.0">
+  <dict>
+    <key>Label</key>
+    <string>xyz.databeets.amy.inlets</string>
+
+    <key>ProgramArguments</key>
+    <array>
+      <string>/path/to/python3</string>
+      <string>-m</string>
+      <string>amy_inlets</string>
+      <string>run</string>
+      <string>--config</string>
+      <string>/path/to/amy-inlets/inlets.toml</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>/path/to/amy-inlets</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+      <key>PYTHONPATH</key>
+      <string>/path/to/amy/inlets/src</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <dict>
+      <key>SuccessfulExit</key>
+      <false/>
+    </dict>
+
+    <key>StandardOutPath</key>
+    <string>/path/to/amy-inlets/logs/inlets.stdout.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>/path/to/amy-inlets/logs/inlets.stderr.log</string>
+  </dict>
+</plist>

@@ -1,0 +1,29 @@
+# systemd unit template for amy-inlets (Linux / cloud host).
+#
+# Copy to /etc/systemd/system/amy-inlets.service (or ~/.config/systemd/user/amy-inlets.service),
+# replace all /path/to/... placeholders, then run:
+#   systemctl daemon-reload
+#   systemctl enable --now amy-inlets
+
+[Unit]
+Description=Amy Inlets — Read-Only Signal Ingestion & Recurrence Daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/amy-inlets
+Environment=PYTHONPATH=/path/to/amy/inlets/src
+EnvironmentFile=/path/to/amy-inlets/inlets.env
+ExecStart=/path/to/python3 -m amy_inlets run --config /path/to/amy-inlets/inlets.toml
+Restart=on-failure
+RestartSec=15
+
+# Basic hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/path/to/amy-inlets/state
+
+[Install]
+WantedBy=multi-user.target

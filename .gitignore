@@ -14,6 +14,9 @@
 # Python
 __pycache__/
 *.py[cod]
+*.egg-info/
+build/
+dist/
 .venv/
 .pytest_cache/
 .mypy_cache/
@@ -22,6 +25,9 @@ __pycache__/
 # Local runtime state & secrets (never commit tokens or logs)
 *.token
 *.log
+*.db
+*.db-shm
+*.db-wal
 state/
 .env
 .env.*

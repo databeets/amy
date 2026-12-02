@@ -1,0 +1,209 @@
+# Amy Inlets configuration example (zero plaintext secrets; zero external dependencies).
+#
+# Quick start:
+#   cp inlets/examples/inlets.toml /path/to/amy-inlets/inlets.toml
+#   chmod 600 /path/to/amy-inlets/inlets.toml
+#   amy-inlets validate --config /path/to/amy-inlets/inlets.toml
+#   amy-inlets run --config /path/to/amy-inlets/inlets.toml --once --dry-run
+
+state_dir = "./state"
+timezone = "local" # Or an IANA zone such as "America/New_York" or "UTC"
+poll_interval_seconds = 60
+log_level = "INFO"
+
+[kaban]
+url = "http://127.0.0.1:4180"
+actor = "owner"
+# Optional bearer auth when Kaban actor identity is enabled:
+# token_env = "KABAN_TOKEN"
+# token_cmd = ["security", "find-generic-password", "-s", "kaban-inlets", "-w"]
+# token_file = "/path/to/kaban/inlets.token"
+timeout_seconds = 10.0
+
+# ---------------------------------------------------------------------------
+# Recurrence & Duty Scheduler
+# Emits deterministic external_ref:
+#   - daily:            recur:<id>:<YYYY-MM-DD>
+#   - weekly:           recur:<id>:<YYYY-Www>
+#   - monthly:          recur:<id>:<YYYY-MM>
+#   - interval_minutes: recur:<id>:<YYYY-MM-DDTHH:MMZ>
+#
+# Placeholders supported in title and body: {date}, {week}, {month}, {rule_id}
+# ---------------------------------------------------------------------------
+
+[[recurrence]]
+id = "daily-morning"
+enabled = false
+cadence = "daily"
+weekdays_only = true
+at = "08:00"
+board = "amy"
+lane = "triage"
+type = "duty:morning"
+impact = 2
+urgency = 2
+title = "Morning briefing & Top 3 ({date})"
+body = "Run amy-morning ritual for {date}: review overview, active boards, goals.md, and today's calendar."
+
+[[recurrence]]
+id = "daily-evening"
+enabled = false
+cadence = "daily"
+weekdays_only = true
+at = "17:30"
+board = "amy"
+lane = "triage"
+type = "duty:evening"
+impact = 2
+urgency = 1
+title = "Evening wrap-up ({date})"
+body = "Run amy-evening ritual for {date}: reconcile Top 3, rollover open loops, and prep tomorrow."
+
+[[recurrence]]
+id = "weekly-review"
+enabled = false
+cadence = "weekly"
+weekday = "fri"
+at = "15:00"
+board = "amy"
+lane = "triage"
+type = "duty:weekly-review"
+impact = 3
+urgency = 2
+title = "Weekly review & goal audit ({week})"
+body = "Run amy-weekly ritual for {week}: score progress against goals.md and prune stale waiting items."
+
+[[recurrence]]
+id = "weekly-project-watchdog"
+enabled = false
+cadence = "weekly"
+weekday = "mon"
+at = "08:30"
+board = "projects"
+lane = "check-in"
+type = "duty:project-watchdog"
+impact = 2
+urgency = 2
+title = "Weekly project portfolio check-in ({week})"
+body = "Run project-check across active milestones, critical paths, and waiting dependencies for {week}."
+
+[[recurrence]]
+id = "monthly-postmortem-mine"
+enabled = false
+cadence = "monthly"
+day = 1
+at = "09:00"
+board = "incidents"
+lane = "audit"
+type = "duty:postmortem-mine"
+impact = 3
+urgency = 2
+title = "Monthly postmortem mining & runbook drift audit ({month})"
+body = "Run incident-audit across postmortems/ for {month}: surface systemic patterns and verify safeguards."
+
+# ---------------------------------------------------------------------------
+# Read-Only Slack Inlet (stars, DMs, mentions, and watched channels)
+# Never calls chat.postMessage or any Slack write API.
+# ---------------------------------------------------------------------------
+
+[slack]
+enabled = false
+poll_interval_seconds = 300
+api_base_url = "https://slack.com/api"
+token_env = "SLACK_BOT_TOKEN"
+# token_cmd = ["security", "find-generic-password", "-s", "amy-slack-token", "-w"]
+# app_token_env = "SLACK_APP_TOKEN" # Optional Socket Mode app token (xapp-...)
+user_id = "" # Optional; auto-resolved via auth.test when empty
+poll_saved = true
+poll_dms = true
+channels = ["architecture", "rfcs", "inc-*"]
+lookback_hours = 24
+include_thread_replies = true
+
+saved_board = "amy"
+saved_lane = "triage"
+dm_board = "amy"
+dm_lane = "triage"
+mention_board = "amy"
+mention_lane = "triage"
+
+[[slack.routes]]
+pattern = "^(architecture|rfcs)$"
+board = "reviews"
+lane = "brief"
+
+[[slack.routes]]
+pattern = "^inc-"
+board = "incidents"
+lane = "synthesize"
+
+# ---------------------------------------------------------------------------
+# GitHub PR & Schema Radar
+# Emits cards only for review requests or PRs touching schema/interface files.
+# ---------------------------------------------------------------------------
+
+[github]
+enabled = false
+poll_interval_seconds = 300
+api_base_url = "https://api.github.com" # Or https://github.example.com/api/v3
+token_env = "GITHUB_TOKEN"
+# token_cmd = ["gh", "auth", "token"]
+use_gh_cli = false # Optional fallback to `gh api`
+username = "" # GitHub login for review-request matching
+repos = [] # e.g. ["example-org/core-api", "example-org/events"]
+orgs = [] # Optional org-wide PR scan
+watch_review_requests = true
+watch_schema_changes = true
+schema_globs = [
+  "**/*.proto",
+  "**/openapi*.yaml",
+  "**/openapi*.yml",
+  "**/openapi*.json",
+  "**/migrations/**/*.sql",
+  "**/*.graphql",
+  "**/*.avsc",
+]
+board = "reviews"
+lane = "brief"
+card_type = "pr-review"
+max_prs_per_repo = 30
+
+# ---------------------------------------------------------------------------
+# Read-Only ICS Calendar Inlet
+# Supports https:// ICS feeds or local .ics files (zero OAuth lock-in).
+# ---------------------------------------------------------------------------
+
+[calendar]
+enabled = false
+poll_interval_seconds = 300
+feeds = [] # e.g. ["https://calendar.example.com/private/basic.ics", "/path/to/work.ics"]
+# token_env = "CALENDAR_FEED_TOKEN"
+lookahead_hours = 24
+skip_declined = true
+skip_cancelled = true
+skip_all_day = false
+skip_solo = true
+attendee_emails = [] # e.g. ["engineer@example.com"]
+ignore_title_patterns = ["Focus*", "Lunch*", "OOO*", "Out of Office*", "Blocked*"]
+board = "amy"
+lane = "triage"
+
+# ---------------------------------------------------------------------------
+# Read-Only IMAP Email Inlet
+# Opens mailboxes with readonly=True and fetches BODY.PEEK[] (never marks read).
+# ---------------------------------------------------------------------------
+
+[email]
+enabled = false
+poll_interval_seconds = 300
+host = "imap.example.com"
+port = 993
+username = "engineer@example.com"
+password_env = "IMAP_PASSWORD"
+# password_cmd = ["security", "find-generic-password", "-s", "amy-imap-password", "-w"]
+folder = "INBOX"
+search_criteria = "FLAGGED"
+max_messages = 25
+lookback_days = 14
+board = "amy"
+lane = "triage"

@@ -1,0 +1,978 @@
+"""Configuration loading, secret resolution, and strict validation for amy-inlets."""
+
+from __future__ import annotations
+
+import importlib
+import os
+import re
+import subprocess
+import tomllib
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+DEFAULT_SCHEMA_GLOBS: tuple[str, ...] = (
+    "**/*.proto",
+    "**/openapi*.yaml",
+    "**/openapi*.yml",
+    "**/openapi*.json",
+    "**/migrations/**/*.sql",
+    "**/*.graphql",
+    "**/*.avsc",
+)
+
+_FORBIDDEN_SECRET_KEYS = frozenset(
+    {
+        "token",
+        "bot_token",
+        "app_token",
+        "access_token",
+        "password",
+        "passwd",
+        "secret",
+        "api_key",
+    }
+)
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_RULE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_TIME_HM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+VALID_CADENCES = frozenset({"daily", "weekly", "monthly", "interval_minutes"})
+WEEKDAY_MAP: dict[str, int] = {
+    "mon": 0,
+    "monday": 0,
+    "tue": 1,
+    "tues": 1,
+    "tuesday": 1,
+    "wed": 2,
+    "wednesday": 2,
+    "thu": 3,
+    "thur": 3,
+    "thurs": 3,
+    "thursday": 3,
+    "fri": 4,
+    "friday": 4,
+    "sat": 5,
+    "saturday": 5,
+    "sun": 6,
+    "sunday": 6,
+}
+
+
+class ConfigError(Exception):
+    """Raised when configuration cannot be parsed or fails validation."""
+
+    def __init__(self, message: str, *, errors: Sequence[str] | None = None) -> None:
+        super().__init__(message)
+        self.errors: tuple[str, ...] = tuple(errors) if errors is not None else (message,)
+
+
+class SecretError(Exception):
+    """Raised when resolving a required secret from env/command/file fails."""
+
+
+@dataclass(frozen=True)
+class KabanConfig:
+    url: str = "http://127.0.0.1:4180"
+    actor: str | None = "owner"
+    token_env: str | None = None
+    token_cmd: tuple[str, ...] = ()
+    token_file: Path | None = None
+    timeout_seconds: float = 10.0
+
+
+@dataclass(frozen=True)
+class RecurrenceRule:
+    id: str
+    cadence: str
+    title: str
+    board: str = "amy"
+    lane: str | None = None
+    body: str = ""
+    type: str | None = None
+    goal: str | None = None
+    impact: int | None = None
+    urgency: int | None = None
+    source: str | None = None
+    enabled: bool = True
+    at: str | None = None
+    weekdays_only: bool = False
+    weekday: str | None = None
+    day: int | None = None
+    interval_minutes: int | None = None
+
+
+@dataclass(frozen=True)
+class SlackRouteRule:
+    pattern: str
+    board: str
+    lane: str | None = None
+    type: str | None = None
+
+
+DEFAULT_SLACK_ROUTES: tuple[SlackRouteRule, ...] = (
+    SlackRouteRule(pattern=r"^(architecture|rfcs)$", board="reviews", lane="brief"),
+    SlackRouteRule(pattern=r"^inc-", board="incidents", lane="synthesize"),
+)
+
+
+@dataclass(frozen=True)
+class SlackConfig:
+    enabled: bool = False
+    poll_interval_seconds: int = 300
+    api_base_url: str = "https://slack.com/api"
+    token_env: str | None = "SLACK_BOT_TOKEN"
+    token_cmd: tuple[str, ...] = ()
+    app_token_env: str | None = None
+    app_token_cmd: tuple[str, ...] = ()
+    user_id: str = ""
+    poll_saved: bool = True
+    poll_dms: bool = True
+    channels: tuple[str, ...] = ()
+    lookback_hours: int = 24
+    include_thread_replies: bool = True
+    saved_board: str = "amy"
+    saved_lane: str | None = "triage"
+    dm_board: str = "amy"
+    dm_lane: str | None = "triage"
+    mention_board: str = "amy"
+    mention_lane: str | None = "triage"
+    routes: tuple[SlackRouteRule, ...] = DEFAULT_SLACK_ROUTES
+
+
+@dataclass(frozen=True)
+class GitHubConfig:
+    enabled: bool = False
+    poll_interval_seconds: int = 300
+    api_base_url: str = "https://api.github.com"
+    token_env: str | None = "GITHUB_TOKEN"
+    token_cmd: tuple[str, ...] = ()
+    use_gh_cli: bool = False
+    username: str = ""
+    repos: tuple[str, ...] = ()
+    orgs: tuple[str, ...] = ()
+    schema_globs: tuple[str, ...] = DEFAULT_SCHEMA_GLOBS
+    watch_review_requests: bool = True
+    watch_schema_changes: bool = True
+    board: str = "reviews"
+    lane: str | None = "brief"
+    card_type: str = "pr-review"
+    max_prs_per_repo: int = 30
+
+
+@dataclass(frozen=True)
+class CalendarConfig:
+    enabled: bool = False
+    poll_interval_seconds: int = 300
+    feeds: tuple[str, ...] = ()
+    token_env: str | None = None
+    token_cmd: tuple[str, ...] = ()
+    lookahead_hours: int = 24
+    skip_declined: bool = True
+    skip_cancelled: bool = True
+    skip_all_day: bool = False
+    skip_solo: bool = True
+    attendee_emails: tuple[str, ...] = ()
+    ignore_title_patterns: tuple[str, ...] = (
+        "Focus*",
+        "Lunch*",
+        "OOO*",
+        "Out of Office*",
+        "Blocked*",
+    )
+    board: str = "amy"
+    lane: str | None = "triage"
+
+
+@dataclass(frozen=True)
+class EmailConfig:
+    enabled: bool = False
+    poll_interval_seconds: int = 300
+    host: str = ""
+    port: int = 993
+    username: str = ""
+    password_env: str | None = None
+    password_cmd: tuple[str, ...] = ()
+    token_env: str | None = None
+    token_cmd: tuple[str, ...] = ()
+    folder: str = "INBOX"
+    search_criteria: str = "FLAGGED"
+    max_messages: int = 25
+    lookback_days: int = 14
+    board: str = "amy"
+    lane: str | None = "triage"
+
+
+@dataclass(frozen=True)
+class InletsConfig:
+    state_dir: Path = field(default_factory=lambda: Path("state"))
+    timezone: str = "local"
+    poll_interval_seconds: int = 60
+    log_level: str = "INFO"
+    kaban: KabanConfig = field(default_factory=KabanConfig)
+    recurrence: tuple[RecurrenceRule, ...] = ()
+    slack: SlackConfig = field(default_factory=SlackConfig)
+    github: GitHubConfig = field(default_factory=GitHubConfig)
+    calendar: CalendarConfig = field(default_factory=CalendarConfig)
+    email: EmailConfig = field(default_factory=EmailConfig)
+    config_path: Path | None = None
+
+
+def resolve_secret(
+    *,
+    env_name: str | None = None,
+    cmd: Sequence[str] = (),
+    file_path: Path | None = None,
+    required: bool = False,
+    label: str = "secret",
+    environ: Mapping[str, str] | None = None,
+    cmd_runner: Callable[[Sequence[str]], str] | None = None,
+) -> str | None:
+    """Resolve a secret strictly from environment variable, command, or private file.
+
+    Never includes secret contents in exceptions or logs.
+    """
+    env = os.environ if environ is None else environ
+    if env_name:
+        value = env.get(env_name, "").strip()
+        if value:
+            return value
+    if cmd:
+        try:
+            if cmd_runner is not None:
+                output = cmd_runner(cmd)
+            else:
+                proc = subprocess.run(
+                    list(cmd),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=15,
+                )
+                output = proc.stdout
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise SecretError(
+                f"failed to resolve {label} via command: {type(exc).__name__}"
+            ) from None
+        cleaned = output.strip()
+        if cleaned:
+            return cleaned
+    if file_path is not None:
+        try:
+            content = file_path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise SecretError(f"failed to read {label} file {file_path}: {exc.strerror}") from None
+        if content:
+            return content
+    if required:
+        sources: list[str] = []
+        if env_name:
+            sources.append(f"env:{env_name}")
+        if cmd:
+            sources.append("token_cmd")
+        if file_path is not None:
+            sources.append(f"file:{file_path}")
+        hint = ", ".join(sources) if sources else "none configured"
+        raise SecretError(f"required {label} could not be resolved ({hint})")
+    return None
+
+
+def _check_http_url(url: str) -> bool:
+    parts = urlsplit(url)
+    return parts.scheme in ("http", "https") and bool(parts.netloc)
+
+
+def _validate_secret_source(
+    errors: list[str],
+    prefix: str,
+    env_name: str | None,
+    cmd: tuple[str, ...],
+    file_path: Path | None = None,
+    *,
+    env_field: str = "token_env",
+    cmd_field: str = "token_cmd",
+) -> None:
+    if env_name is not None and (
+        not isinstance(env_name, str) or not _ENV_NAME_RE.fullmatch(env_name)
+    ):
+        errors.append(f"{prefix}.{env_field}: invalid environment variable name {env_name!r}")
+    if cmd and any(not isinstance(part, str) or not part for part in cmd):
+        errors.append(f"{prefix}.{cmd_field}: command entries must be non-empty strings")
+    if file_path is not None and not str(file_path).strip():
+        errors.append(f"{prefix}.token_file: must not be empty")
+
+
+def validate_config(config: InletsConfig) -> list[str]:
+    """Validate an InletsConfig instance and return human-readable error strings."""
+    errors: list[str] = []
+
+    if not str(config.state_dir).strip():
+        errors.append("state_dir: must not be empty")
+
+    if config.timezone != "local":
+        try:
+            ZoneInfo(config.timezone)
+        except (ZoneInfoNotFoundError, ValueError):
+            errors.append(f"timezone: unknown IANA timezone {config.timezone!r}")
+
+    if config.poll_interval_seconds < 1:
+        errors.append("poll_interval_seconds: must be >= 1")
+
+    if config.log_level.upper() not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
+        errors.append(f"log_level: invalid level {config.log_level!r}")
+
+    # Kaban
+    if not _check_http_url(config.kaban.url):
+        errors.append(
+            f"kaban.url: must be an http:// or https:// URL with host, got {config.kaban.url!r}"
+        )
+    if config.kaban.timeout_seconds <= 0:
+        errors.append("kaban.timeout_seconds: must be > 0")
+    if config.kaban.actor is not None and not config.kaban.actor.strip():
+        errors.append("kaban.actor: must not be blank when set")
+    _validate_secret_source(
+        errors,
+        "kaban",
+        config.kaban.token_env,
+        config.kaban.token_cmd,
+        config.kaban.token_file,
+    )
+
+    # Recurrence rules
+    seen_rule_ids: set[str] = set()
+    for idx, rule in enumerate(config.recurrence):
+        prefix = f"recurrence[{idx}]"
+        if not rule.id or not _RULE_ID_RE.fullmatch(rule.id):
+            errors.append(f"{prefix}.id: must match [A-Za-z0-9._-]+, got {rule.id!r}")
+        elif rule.id in seen_rule_ids:
+            errors.append(f"{prefix}.id: duplicate rule id {rule.id!r}")
+        seen_rule_ids.add(rule.id)
+
+        if rule.cadence not in VALID_CADENCES:
+            errors.append(
+                f"{prefix}.cadence: must be one of {sorted(VALID_CADENCES)}, got {rule.cadence!r}"
+            )
+        if not rule.board.strip():
+            errors.append(f"{prefix}.board: must not be empty")
+        if not rule.title.strip():
+            errors.append(f"{prefix}.title: must not be empty")
+        if rule.at is not None and _TIME_HM_RE.fullmatch(rule.at) is None:
+            errors.append(f"{prefix}.at: must be HH:MM (24-hour), got {rule.at!r}")
+        if rule.impact is not None and not 1 <= rule.impact <= 3:
+            errors.append(f"{prefix}.impact: must be between 1 and 3, got {rule.impact}")
+        if rule.urgency is not None and not 1 <= rule.urgency <= 3:
+            errors.append(f"{prefix}.urgency: must be between 1 and 3, got {rule.urgency}")
+
+        if rule.cadence == "weekly":
+            if not rule.weekday or rule.weekday.lower() not in WEEKDAY_MAP:
+                errors.append(
+                    f"{prefix}.weekday: weekly rule requires weekday in mon..sun, "
+                    f"got {rule.weekday!r}"
+                )
+        elif rule.cadence == "monthly":
+            if rule.day is None or not 1 <= rule.day <= 31:
+                errors.append(f"{prefix}.day: monthly rule requires day in 1..31, got {rule.day!r}")
+        elif rule.cadence == "interval_minutes" and (
+            rule.interval_minutes is None or rule.interval_minutes < 1
+        ):
+            errors.append(f"{prefix}.interval_minutes: must be >= 1, got {rule.interval_minutes!r}")
+
+    # Slack
+    if not _check_http_url(config.slack.api_base_url):
+        errors.append(f"slack.api_base_url: invalid URL {config.slack.api_base_url!r}")
+    if config.slack.poll_interval_seconds < 1:
+        errors.append("slack.poll_interval_seconds: must be >= 1")
+    if config.slack.lookback_hours < 1:
+        errors.append("slack.lookback_hours: must be >= 1")
+    _validate_secret_source(errors, "slack", config.slack.token_env, config.slack.token_cmd)
+    _validate_secret_source(
+        errors,
+        "slack",
+        config.slack.app_token_env,
+        config.slack.app_token_cmd,
+        env_field="app_token_env",
+        cmd_field="app_token_cmd",
+    )
+    for idx, route in enumerate(config.slack.routes):
+        try:
+            re.compile(route.pattern)
+        except re.error as exc:
+            errors.append(f"slack.routes[{idx}].pattern: invalid regex {route.pattern!r}: {exc}")
+        if not route.board.strip():
+            errors.append(f"slack.routes[{idx}].board: must not be empty")
+    if config.slack.enabled:
+        has_bot = bool(config.slack.token_env or config.slack.token_cmd)
+        if not has_bot:
+            errors.append("slack: enabled=true requires token_env or token_cmd")
+        if not (config.slack.poll_saved or config.slack.poll_dms or config.slack.channels):
+            errors.append(
+                "slack: enabled=true requires at least one of poll_saved, poll_dms, or channels"
+            )
+
+    # GitHub
+    if not _check_http_url(config.github.api_base_url):
+        errors.append(f"github.api_base_url: invalid URL {config.github.api_base_url!r}")
+    if config.github.poll_interval_seconds < 1:
+        errors.append("github.poll_interval_seconds: must be >= 1")
+    if config.github.max_prs_per_repo < 1:
+        errors.append("github.max_prs_per_repo: must be >= 1")
+    _validate_secret_source(errors, "github", config.github.token_env, config.github.token_cmd)
+    if config.github.enabled:
+        if not (config.github.repos or config.github.orgs):
+            errors.append("github: enabled=true requires at least one entry in repos or orgs")
+        for idx, repo in enumerate(config.github.repos):
+            if "/" not in repo or len(repo.split("/")) != 2 or any(not p for p in repo.split("/")):
+                errors.append(f"github.repos[{idx}]: expected 'owner/repo', got {repo!r}")
+        if config.github.watch_review_requests and not config.github.username.strip():
+            errors.append("github.username: required when watch_review_requests = true")
+        if not (config.github.token_env or config.github.token_cmd or config.github.use_gh_cli):
+            errors.append(
+                "github: enabled=true requires token_env, token_cmd, or use_gh_cli = true"
+            )
+
+    # Calendar
+    if config.calendar.poll_interval_seconds < 1:
+        errors.append("calendar.poll_interval_seconds: must be >= 1")
+    if config.calendar.lookahead_hours < 1:
+        errors.append("calendar.lookahead_hours: must be >= 1")
+    _validate_secret_source(
+        errors, "calendar", config.calendar.token_env, config.calendar.token_cmd
+    )
+    if config.calendar.enabled and not config.calendar.feeds:
+        errors.append("calendar.feeds: enabled=true requires at least one ICS URL or file path")
+
+    # Email
+    if config.email.poll_interval_seconds < 1:
+        errors.append("email.poll_interval_seconds: must be >= 1")
+    if not 1 <= config.email.port <= 65535:
+        errors.append(f"email.port: must be 1..65535, got {config.email.port}")
+    if config.email.max_messages < 1:
+        errors.append("email.max_messages: must be >= 1")
+    if config.email.lookback_days < 0:
+        errors.append("email.lookback_days: must be >= 0")
+    _validate_secret_source(
+        errors,
+        "email",
+        config.email.password_env,
+        config.email.password_cmd,
+        env_field="password_env",
+        cmd_field="password_cmd",
+    )
+    _validate_secret_source(errors, "email", config.email.token_env, config.email.token_cmd)
+    if config.email.enabled:
+        if not config.email.host.strip():
+            errors.append("email.host: required when email.enabled = true")
+        if not config.email.username.strip():
+            errors.append("email.username: required when email.enabled = true")
+        has_secret = bool(
+            config.email.password_env
+            or config.email.password_cmd
+            or config.email.token_env
+            or config.email.token_cmd
+        )
+        if not has_secret:
+            errors.append(
+                "email: enabled=true requires password_env, password_cmd, token_env, or token_cmd"
+            )
+
+    return errors
+
+
+def _reject_plaintext_secrets(section_name: str, data: Mapping[str, Any]) -> None:
+    for key in _FORBIDDEN_SECRET_KEYS:
+        if key in data:
+            raise ConfigError(
+                f"plaintext secret key '{section_name}.{key}' is forbidden; "
+                "use token_env / token_cmd (or password_env / password_cmd) instead"
+            )
+
+
+def _as_mapping(value: Any, path: str) -> Mapping[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ConfigError(f"{path}: expected table/mapping, got {type(value).__name__}")
+    return value
+
+
+def _check_known_keys(section: Mapping[str, Any], allowed: frozenset[str], path: str) -> None:
+    unknown = sorted(set(section.keys()) - allowed)
+    if unknown:
+        raise ConfigError(f"{path}: unknown configuration key(s): {', '.join(unknown)}")
+
+
+def _str_or_none(value: Any, path: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ConfigError(f"{path}: expected string, got {type(value).__name__}")
+    return value
+
+
+def _str_val(value: Any, path: str, default: str = "") -> str:
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise ConfigError(f"{path}: expected string, got {type(value).__name__}")
+    return value
+
+
+def _bool_val(value: Any, path: str, default: bool) -> bool:
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise ConfigError(f"{path}: expected boolean, got {type(value).__name__}")
+    return value
+
+
+def _int_val(value: Any, path: str, default: int) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f"{path}: expected integer, got {type(value).__name__}")
+    return value
+
+
+def _opt_int_val(value: Any, path: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ConfigError(f"{path}: expected integer, got {type(value).__name__}")
+    return value
+
+
+def _float_val(value: Any, path: str, default: float) -> float:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ConfigError(f"{path}: expected number, got {type(value).__name__}")
+    return float(value)
+
+
+def _str_tuple(value: Any, path: str, default: tuple[str, ...] = ()) -> tuple[str, ...]:
+    if value is None:
+        return default
+    if not isinstance(value, (list, tuple)) or any(not isinstance(item, str) for item in value):
+        raise ConfigError(f"{path}: expected list of strings")
+    return tuple(value)
+
+
+def _resolve_path(raw: str, base_dir: Path | None) -> Path:
+    expanded = Path(raw).expanduser()
+    if not expanded.is_absolute() and base_dir is not None:
+        return (base_dir / expanded).resolve()
+    return expanded
+
+
+def _resolve_feed(raw: str, base_dir: Path | None) -> str:
+    if "://" in raw:
+        return raw
+    path = Path(raw).expanduser()
+    if not path.is_absolute() and base_dir is not None:
+        return str((base_dir / path).resolve())
+    return str(path)
+
+
+def _parse_recurrence(raw: Any) -> tuple[RecurrenceRule, ...]:
+    if raw is None:
+        return ()
+    entries: list[Mapping[str, Any]] = []
+    if isinstance(raw, Mapping):
+        for key, item in raw.items():
+            sub = dict(_as_mapping(item, f"recurrence.{key}"))
+            sub.setdefault("id", str(key))
+            entries.append(sub)
+    elif isinstance(raw, list):
+        for idx, item in enumerate(raw):
+            entries.append(_as_mapping(item, f"recurrence[{idx}]"))
+    else:
+        raise ConfigError("recurrence: expected list of rules or table keyed by rule id")
+
+    allowed = frozenset(
+        {
+            "id",
+            "cadence",
+            "title",
+            "board",
+            "lane",
+            "body",
+            "type",
+            "goal",
+            "impact",
+            "urgency",
+            "source",
+            "enabled",
+            "at",
+            "weekdays_only",
+            "weekday",
+            "day",
+            "interval_minutes",
+        }
+    )
+    rules: list[RecurrenceRule] = []
+    for idx, entry in enumerate(entries):
+        path = f"recurrence[{idx}]"
+        _check_known_keys(entry, allowed, path)
+        rules.append(
+            RecurrenceRule(
+                id=_str_val(entry.get("id"), f"{path}.id"),
+                cadence=_str_val(entry.get("cadence"), f"{path}.cadence"),
+                title=_str_val(entry.get("title"), f"{path}.title"),
+                board=_str_val(entry.get("board"), f"{path}.board", "amy"),
+                lane=_str_or_none(entry.get("lane"), f"{path}.lane"),
+                body=_str_val(entry.get("body"), f"{path}.body", ""),
+                type=_str_or_none(entry.get("type"), f"{path}.type"),
+                goal=_str_or_none(entry.get("goal"), f"{path}.goal"),
+                impact=_opt_int_val(entry.get("impact"), f"{path}.impact"),
+                urgency=_opt_int_val(entry.get("urgency"), f"{path}.urgency"),
+                source=_str_or_none(entry.get("source"), f"{path}.source"),
+                enabled=_bool_val(entry.get("enabled"), f"{path}.enabled", True),
+                at=_str_or_none(entry.get("at"), f"{path}.at"),
+                weekdays_only=_bool_val(entry.get("weekdays_only"), f"{path}.weekdays_only", False),
+                weekday=_str_or_none(entry.get("weekday"), f"{path}.weekday"),
+                day=_opt_int_val(entry.get("day"), f"{path}.day"),
+                interval_minutes=_opt_int_val(
+                    entry.get("interval_minutes"), f"{path}.interval_minutes"
+                ),
+            )
+        )
+    return tuple(rules)
+
+
+def _parse_slack(raw: Any) -> SlackConfig:
+    sec = _as_mapping(raw, "slack")
+    _reject_plaintext_secrets("slack", sec)
+    allowed = frozenset(
+        {
+            "enabled",
+            "poll_interval_seconds",
+            "api_base_url",
+            "token_env",
+            "token_cmd",
+            "app_token_env",
+            "app_token_cmd",
+            "user_id",
+            "poll_saved",
+            "poll_dms",
+            "channels",
+            "lookback_hours",
+            "include_thread_replies",
+            "saved_board",
+            "saved_lane",
+            "dm_board",
+            "dm_lane",
+            "mention_board",
+            "mention_lane",
+            "routes",
+        }
+    )
+    _check_known_keys(sec, allowed, "slack")
+
+    routes = DEFAULT_SLACK_ROUTES
+    if "routes" in sec:
+        raw_routes = sec["routes"]
+        if not isinstance(raw_routes, list):
+            raise ConfigError("slack.routes: expected list of route tables")
+        parsed_routes: list[SlackRouteRule] = []
+        route_allowed = frozenset({"pattern", "board", "lane", "type"})
+        for idx, item in enumerate(raw_routes):
+            rpath = f"slack.routes[{idx}]"
+            rmap = _as_mapping(item, rpath)
+            _check_known_keys(rmap, route_allowed, rpath)
+            parsed_routes.append(
+                SlackRouteRule(
+                    pattern=_str_val(rmap.get("pattern"), f"{rpath}.pattern"),
+                    board=_str_val(rmap.get("board"), f"{rpath}.board"),
+                    lane=_str_or_none(rmap.get("lane"), f"{rpath}.lane"),
+                    type=_str_or_none(rmap.get("type"), f"{rpath}.type"),
+                )
+            )
+        routes = tuple(parsed_routes)
+
+    return SlackConfig(
+        enabled=_bool_val(sec.get("enabled"), "slack.enabled", False),
+        poll_interval_seconds=_int_val(
+            sec.get("poll_interval_seconds"), "slack.poll_interval_seconds", 300
+        ),
+        api_base_url=_str_val(
+            sec.get("api_base_url"), "slack.api_base_url", "https://slack.com/api"
+        ).rstrip("/"),
+        token_env=_str_or_none(sec.get("token_env"), "slack.token_env")
+        if "token_env" in sec
+        else "SLACK_BOT_TOKEN",
+        token_cmd=_str_tuple(sec.get("token_cmd"), "slack.token_cmd"),
+        app_token_env=_str_or_none(sec.get("app_token_env"), "slack.app_token_env"),
+        app_token_cmd=_str_tuple(sec.get("app_token_cmd"), "slack.app_token_cmd"),
+        user_id=_str_val(sec.get("user_id"), "slack.user_id", ""),
+        poll_saved=_bool_val(sec.get("poll_saved"), "slack.poll_saved", True),
+        poll_dms=_bool_val(sec.get("poll_dms"), "slack.poll_dms", True),
+        channels=_str_tuple(sec.get("channels"), "slack.channels"),
+        lookback_hours=_int_val(sec.get("lookback_hours"), "slack.lookback_hours", 24),
+        include_thread_replies=_bool_val(
+            sec.get("include_thread_replies"), "slack.include_thread_replies", True
+        ),
+        saved_board=_str_val(sec.get("saved_board"), "slack.saved_board", "amy"),
+        saved_lane=_str_or_none(sec.get("saved_lane"), "slack.saved_lane")
+        if "saved_lane" in sec
+        else "triage",
+        dm_board=_str_val(sec.get("dm_board"), "slack.dm_board", "amy"),
+        dm_lane=_str_or_none(sec.get("dm_lane"), "slack.dm_lane") if "dm_lane" in sec else "triage",
+        mention_board=_str_val(sec.get("mention_board"), "slack.mention_board", "amy"),
+        mention_lane=_str_or_none(sec.get("mention_lane"), "slack.mention_lane")
+        if "mention_lane" in sec
+        else "triage",
+        routes=routes,
+    )
+
+
+def _parse_github(raw: Any) -> GitHubConfig:
+    sec = _as_mapping(raw, "github")
+    _reject_plaintext_secrets("github", sec)
+    allowed = frozenset(
+        {
+            "enabled",
+            "poll_interval_seconds",
+            "api_base_url",
+            "token_env",
+            "token_cmd",
+            "use_gh_cli",
+            "username",
+            "repos",
+            "orgs",
+            "schema_globs",
+            "watch_review_requests",
+            "watch_schema_changes",
+            "board",
+            "lane",
+            "card_type",
+            "max_prs_per_repo",
+        }
+    )
+    _check_known_keys(sec, allowed, "github")
+    return GitHubConfig(
+        enabled=_bool_val(sec.get("enabled"), "github.enabled", False),
+        poll_interval_seconds=_int_val(
+            sec.get("poll_interval_seconds"), "github.poll_interval_seconds", 300
+        ),
+        api_base_url=_str_val(
+            sec.get("api_base_url"), "github.api_base_url", "https://api.github.com"
+        ).rstrip("/"),
+        token_env=_str_or_none(sec.get("token_env"), "github.token_env")
+        if "token_env" in sec
+        else "GITHUB_TOKEN",
+        token_cmd=_str_tuple(sec.get("token_cmd"), "github.token_cmd"),
+        use_gh_cli=_bool_val(sec.get("use_gh_cli"), "github.use_gh_cli", False),
+        username=_str_val(sec.get("username"), "github.username", ""),
+        repos=_str_tuple(sec.get("repos"), "github.repos"),
+        orgs=_str_tuple(sec.get("orgs"), "github.orgs"),
+        schema_globs=_str_tuple(
+            sec.get("schema_globs"), "github.schema_globs", DEFAULT_SCHEMA_GLOBS
+        ),
+        watch_review_requests=_bool_val(
+            sec.get("watch_review_requests"), "github.watch_review_requests", True
+        ),
+        watch_schema_changes=_bool_val(
+            sec.get("watch_schema_changes"), "github.watch_schema_changes", True
+        ),
+        board=_str_val(sec.get("board"), "github.board", "reviews"),
+        lane=_str_or_none(sec.get("lane"), "github.lane") if "lane" in sec else "brief",
+        card_type=_str_val(sec.get("card_type"), "github.card_type", "pr-review"),
+        max_prs_per_repo=_int_val(sec.get("max_prs_per_repo"), "github.max_prs_per_repo", 30),
+    )
+
+
+def _parse_calendar(raw: Any, base_dir: Path | None) -> CalendarConfig:
+    sec = _as_mapping(raw, "calendar")
+    _reject_plaintext_secrets("calendar", sec)
+    allowed = frozenset(
+        {
+            "enabled",
+            "poll_interval_seconds",
+            "feeds",
+            "token_env",
+            "token_cmd",
+            "lookahead_hours",
+            "skip_declined",
+            "skip_cancelled",
+            "skip_all_day",
+            "skip_solo",
+            "attendee_emails",
+            "ignore_title_patterns",
+            "board",
+            "lane",
+        }
+    )
+    _check_known_keys(sec, allowed, "calendar")
+    raw_feeds = _str_tuple(sec.get("feeds"), "calendar.feeds")
+    feeds = tuple(_resolve_feed(item, base_dir) for item in raw_feeds)
+    default_ignores = CalendarConfig().ignore_title_patterns
+    return CalendarConfig(
+        enabled=_bool_val(sec.get("enabled"), "calendar.enabled", False),
+        poll_interval_seconds=_int_val(
+            sec.get("poll_interval_seconds"), "calendar.poll_interval_seconds", 300
+        ),
+        feeds=feeds,
+        token_env=_str_or_none(sec.get("token_env"), "calendar.token_env"),
+        token_cmd=_str_tuple(sec.get("token_cmd"), "calendar.token_cmd"),
+        lookahead_hours=_int_val(sec.get("lookahead_hours"), "calendar.lookahead_hours", 24),
+        skip_declined=_bool_val(sec.get("skip_declined"), "calendar.skip_declined", True),
+        skip_cancelled=_bool_val(sec.get("skip_cancelled"), "calendar.skip_cancelled", True),
+        skip_all_day=_bool_val(sec.get("skip_all_day"), "calendar.skip_all_day", False),
+        skip_solo=_bool_val(sec.get("skip_solo"), "calendar.skip_solo", True),
+        attendee_emails=_str_tuple(sec.get("attendee_emails"), "calendar.attendee_emails"),
+        ignore_title_patterns=_str_tuple(
+            sec.get("ignore_title_patterns"), "calendar.ignore_title_patterns", default_ignores
+        ),
+        board=_str_val(sec.get("board"), "calendar.board", "amy"),
+        lane=_str_or_none(sec.get("lane"), "calendar.lane") if "lane" in sec else "triage",
+    )
+
+
+def _parse_email(raw: Any) -> EmailConfig:
+    sec = _as_mapping(raw, "email")
+    _reject_plaintext_secrets("email", sec)
+    allowed = frozenset(
+        {
+            "enabled",
+            "poll_interval_seconds",
+            "host",
+            "port",
+            "username",
+            "password_env",
+            "password_cmd",
+            "token_env",
+            "token_cmd",
+            "folder",
+            "search_criteria",
+            "max_messages",
+            "lookback_days",
+            "board",
+            "lane",
+        }
+    )
+    _check_known_keys(sec, allowed, "email")
+    return EmailConfig(
+        enabled=_bool_val(sec.get("enabled"), "email.enabled", False),
+        poll_interval_seconds=_int_val(
+            sec.get("poll_interval_seconds"), "email.poll_interval_seconds", 300
+        ),
+        host=_str_val(sec.get("host"), "email.host", ""),
+        port=_int_val(sec.get("port"), "email.port", 993),
+        username=_str_val(sec.get("username"), "email.username", ""),
+        password_env=_str_or_none(sec.get("password_env"), "email.password_env"),
+        password_cmd=_str_tuple(sec.get("password_cmd"), "email.password_cmd"),
+        token_env=_str_or_none(sec.get("token_env"), "email.token_env"),
+        token_cmd=_str_tuple(sec.get("token_cmd"), "email.token_cmd"),
+        folder=_str_val(sec.get("folder"), "email.folder", "INBOX"),
+        search_criteria=_str_val(sec.get("search_criteria"), "email.search_criteria", "FLAGGED"),
+        max_messages=_int_val(sec.get("max_messages"), "email.max_messages", 25),
+        lookback_days=_int_val(sec.get("lookback_days"), "email.lookback_days", 14),
+        board=_str_val(sec.get("board"), "email.board", "amy"),
+        lane=_str_or_none(sec.get("lane"), "email.lane") if "lane" in sec else "triage",
+    )
+
+
+def parse_config_dict(
+    data: Mapping[str, Any],
+    *,
+    config_path: Path | None = None,
+    validate: bool = True,
+) -> InletsConfig:
+    """Build and optionally validate an InletsConfig from a parsed TOML/YAML mapping."""
+    allowed_top = frozenset(
+        {
+            "state_dir",
+            "timezone",
+            "poll_interval_seconds",
+            "log_level",
+            "kaban",
+            "recurrence",
+            "slack",
+            "github",
+            "calendar",
+            "email",
+        }
+    )
+    _check_known_keys(data, allowed_top, "config")
+    base_dir = config_path.parent if config_path is not None else None
+
+    state_dir_raw = _str_val(data.get("state_dir"), "state_dir", "state")
+    state_dir = _resolve_path(state_dir_raw, base_dir)
+
+    kaban_raw = _as_mapping(data.get("kaban"), "kaban")
+    _reject_plaintext_secrets("kaban", kaban_raw)
+    _check_known_keys(
+        kaban_raw,
+        frozenset({"url", "actor", "token_env", "token_cmd", "token_file", "timeout_seconds"}),
+        "kaban",
+    )
+    token_file_raw = _str_or_none(kaban_raw.get("token_file"), "kaban.token_file")
+    token_file = _resolve_path(token_file_raw, base_dir) if token_file_raw else None
+
+    kaban = KabanConfig(
+        url=_str_val(kaban_raw.get("url"), "kaban.url", "http://127.0.0.1:4180").rstrip("/"),
+        actor=_str_or_none(kaban_raw.get("actor"), "kaban.actor")
+        if "actor" in kaban_raw
+        else "owner",
+        token_env=_str_or_none(kaban_raw.get("token_env"), "kaban.token_env"),
+        token_cmd=_str_tuple(kaban_raw.get("token_cmd"), "kaban.token_cmd"),
+        token_file=token_file,
+        timeout_seconds=_float_val(kaban_raw.get("timeout_seconds"), "kaban.timeout_seconds", 10.0),
+    )
+
+    cfg = InletsConfig(
+        state_dir=state_dir,
+        timezone=_str_val(data.get("timezone"), "timezone", "local"),
+        poll_interval_seconds=_int_val(
+            data.get("poll_interval_seconds"), "poll_interval_seconds", 60
+        ),
+        log_level=_str_val(data.get("log_level"), "log_level", "INFO"),
+        kaban=kaban,
+        recurrence=_parse_recurrence(data.get("recurrence")),
+        slack=_parse_slack(data.get("slack")),
+        github=_parse_github(data.get("github")),
+        calendar=_parse_calendar(data.get("calendar"), base_dir),
+        email=_parse_email(data.get("email")),
+        config_path=config_path,
+    )
+
+    if validate:
+        errors = validate_config(cfg)
+        if errors:
+            raise ConfigError("\n".join(errors), errors=errors)
+    return cfg
+
+
+def load_config(path: str | Path, *, validate: bool = True) -> InletsConfig:
+    """Load configuration from `.toml` (zero dependencies) or optional `.yaml`/`.yml`."""
+    config_path = Path(path).expanduser().resolve()
+    if not config_path.is_file():
+        raise ConfigError(f"configuration file not found: {config_path}")
+
+    suffix = config_path.suffix.lower()
+    raw_text = config_path.read_text(encoding="utf-8")
+
+    if suffix in (".yaml", ".yml"):
+        try:
+            yaml_mod = importlib.import_module("yaml")
+        except ImportError as exc:
+            raise ConfigError(
+                f"{config_path.name} uses YAML, which requires optional PyYAML; "
+                "use a .toml config for zero-dependency execution"
+            ) from exc
+        loaded = yaml_mod.safe_load(raw_text)
+        if loaded is None:
+            loaded = {}
+        if not isinstance(loaded, Mapping):
+            raise ConfigError("configuration root must be a mapping")
+        data = loaded
+    else:
+        try:
+            data = tomllib.loads(raw_text)
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(f"invalid TOML in {config_path}: {exc}") from None
+
+    return parse_config_dict(data, config_path=config_path, validate=validate)

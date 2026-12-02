@@ -1,0 +1,172 @@
+"""Tests for config loading, secret resolution, and validation."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from amy_inlets.config import (
+    CalendarConfig,
+    ConfigError,
+    EmailConfig,
+    GitHubConfig,
+    InletsConfig,
+    KabanConfig,
+    RecurrenceRule,
+    SecretError,
+    SlackConfig,
+    SlackRouteRule,
+    load_config,
+    resolve_secret,
+    validate_config,
+)
+
+
+class ConfigTests(unittest.TestCase):
+    def test_example_inlets_toml_loads_and_validates(self) -> None:
+        example_path = Path(__file__).resolve().parents[1] / "examples" / "inlets.toml"
+        cfg = load_config(example_path)
+        self.assertEqual(cfg.kaban.url, "http://127.0.0.1:4180")
+        self.assertEqual(len(cfg.recurrence), 5)
+        self.assertEqual(
+            [r.id for r in cfg.recurrence],
+            [
+                "daily-morning",
+                "daily-evening",
+                "weekly-review",
+                "weekly-project-watchdog",
+                "monthly-postmortem-mine",
+            ],
+        )
+        self.assertEqual(validate_config(cfg), [])
+
+    def test_rejects_plaintext_secrets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "inlets.toml"
+            p.write_text(
+                '[slack]\nenabled = true\ntoken = "xoxb-plaintext-secret"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError) as ctx:
+                load_config(p)
+            self.assertIn("plaintext secret key 'slack.token' is forbidden", str(ctx.exception))
+
+    def test_rejects_unknown_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "inlets.toml"
+            p.write_text('[slack]\ntoken_envs = "SLACK_BOT_TOKEN"\n', encoding="utf-8")
+            with self.assertRaises(ConfigError) as ctx:
+                load_config(p)
+            self.assertIn("unknown configuration key", str(ctx.exception))
+
+    def test_resolves_secret_from_env_cmd_and_file(self) -> None:
+        self.assertEqual(
+            resolve_secret(env_name="MY_TOK", environ={"MY_TOK": " secret-1 \n"}),
+            "secret-1",
+        )
+        self.assertEqual(
+            resolve_secret(
+                env_name="UNSET_TOK",
+                cmd=("security", "find-generic-password"),
+                environ={},
+                cmd_runner=lambda cmd: f"cmd-val-{cmd[0]}\n",
+            ),
+            "cmd-val-security",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_file = Path(tmp) / "kaban.token"
+            tok_file.write_text("kaban_abc\n", encoding="utf-8")
+            self.assertEqual(resolve_secret(file_path=tok_file), "kaban_abc")
+
+        with self.assertRaises(SecretError):
+            resolve_secret(env_name="MISSING", required=True, label="slack.token", environ={})
+
+    def test_validation_catches_invalid_fields(self) -> None:
+        cfg = InletsConfig(
+            timezone="Mars/Olympus_Mons",
+            poll_interval_seconds=0,
+            kaban=KabanConfig(url="ftp://bad", timeout_seconds=-1, token_env="1BAD"),
+            recurrence=(
+                RecurrenceRule(id="bad id", cadence="hourly", title="", board=""),
+                RecurrenceRule(id="dup", cadence="weekly", title="X", weekday="funday"),
+                RecurrenceRule(id="dup", cadence="monthly", title="Y", day=45, at="25:99"),
+                RecurrenceRule(
+                    id="intv", cadence="interval_minutes", title="Z", interval_minutes=0
+                ),
+            ),
+            slack=SlackConfig(
+                enabled=True,
+                token_env=None,
+                poll_saved=False,
+                poll_dms=False,
+                channels=(),
+                routes=(SlackRouteRule(pattern="[unclosed", board=""),),
+            ),
+            github=GitHubConfig(enabled=True, repos=("not-a-repo",), username="", token_env=None),
+            calendar=CalendarConfig(enabled=True, feeds=(), lookahead_hours=0),
+            email=EmailConfig(enabled=True, host="", port=70000, username=""),
+        )
+        errors = validate_config(cfg)
+        joined = "\n".join(errors)
+        self.assertIn("timezone:", joined)
+        self.assertIn("kaban.url:", joined)
+        self.assertIn("recurrence[0].id:", joined)
+        self.assertIn("recurrence[0].cadence:", joined)
+        self.assertIn("recurrence[1].weekday:", joined)
+        self.assertIn("recurrence[2].id: duplicate", joined)
+        self.assertIn("recurrence[2].day:", joined)
+        self.assertIn("recurrence[2].at:", joined)
+        self.assertIn("recurrence[3].interval_minutes:", joined)
+        self.assertIn("slack.routes[0].pattern:", joined)
+        self.assertIn("github.repos[0]:", joined)
+        self.assertIn("github.username:", joined)
+        self.assertIn("calendar.feeds:", joined)
+        self.assertIn("email.host:", joined)
+        self.assertIn("email.port:", joined)
+
+    def test_supports_table_keyed_recurrence_and_relative_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            p = base / "inlets.toml"
+            p.write_text(
+                """
+state_dir = "my-state"
+
+[calendar]
+enabled = true
+feeds = ["local.ics"]
+
+[recurrence.standup]
+cadence = "daily"
+weekdays_only = true
+at = "09:15"
+board = "amy"
+lane = "triage"
+title = "Standup prep {date}"
+""",
+                encoding="utf-8",
+            )
+            cfg = load_config(p)
+            self.assertEqual(cfg.state_dir, (base / "my-state").resolve())
+            self.assertEqual(cfg.calendar.feeds[0], str((base / "local.ics").resolve()))
+            self.assertEqual(len(cfg.recurrence), 1)
+            self.assertEqual(cfg.recurrence[0].id, "standup")
+
+    def test_yaml_config_gives_clear_error_when_pyyaml_absent_or_loads_when_present(self) -> None:
+        import importlib.util
+
+        with tempfile.TemporaryDirectory() as tmp:
+            yml = Path(tmp) / "inlets.yaml"
+            yml.write_text("timezone: UTC\n", encoding="utf-8")
+            if importlib.util.find_spec("yaml") is None:
+                with self.assertRaises(ConfigError) as ctx:
+                    load_config(yml)
+                self.assertIn("optional PyYAML", str(ctx.exception))
+            else:
+                cfg = load_config(yml)
+                self.assertEqual(cfg.timezone, "UTC")
+
+
+if __name__ == "__main__":
+    unittest.main()
