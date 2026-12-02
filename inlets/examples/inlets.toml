@@ -73,14 +73,16 @@ urgency = 2
 title = "Weekly review & goal audit ({week})"
 body = "Run amy-weekly ritual for {week}: score progress against goals.md and prune stale waiting items."
 
+# Audits active cards on the `projects` board and surfaces slips on `amy`
+# (avoids invalid `planned -> check-in` transitions and keeps duty cards off the Gantt timeline).
 [[recurrence]]
 id = "weekly-project-watchdog"
 enabled = false
 cadence = "weekly"
 weekday = "mon"
 at = "08:30"
-board = "projects"
-lane = "check-in"
+board = "amy"
+lane = "triage"
 type = "duty:project-watchdog"
 impact = 2
 urgency = 2
@@ -165,7 +167,7 @@ schema_globs = [
 ]
 board = "reviews"
 lane = "brief"
-card_type = "pr-review"
+card_type = "duty:pr-review"
 max_prs_per_repo = 30
 
 # ---------------------------------------------------------------------------

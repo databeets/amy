@@ -159,7 +159,7 @@ class GitHubConfig:
     watch_schema_changes: bool = True
     board: str = "reviews"
     lane: str | None = "brief"
-    card_type: str = "pr-review"
+    card_type: str = "duty:pr-review"
     max_prs_per_repo: int = 30
 
 
@@ -779,7 +779,7 @@ def _parse_github(raw: Any) -> GitHubConfig:
         ),
         board=_str_val(sec.get("board"), "github.board", "reviews"),
         lane=_str_or_none(sec.get("lane"), "github.lane") if "lane" in sec else "brief",
-        card_type=_str_val(sec.get("card_type"), "github.card_type", "pr-review"),
+        card_type=_str_val(sec.get("card_type"), "github.card_type", "duty:pr-review"),
         max_prs_per_repo=_int_val(sec.get("max_prs_per_repo"), "github.max_prs_per_repo", 30),
     )
 

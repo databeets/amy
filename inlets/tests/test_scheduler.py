@@ -46,8 +46,8 @@ class SchedulerTests(unittest.TestCase):
             cadence="weekly",
             weekday="mon",
             at="08:30",
-            board="projects",
-            lane="check-in",
+            board="amy",
+            lane="triage",
             title="Project check {week}",
         )
         monthly = RecurrenceRule(
@@ -67,7 +67,8 @@ class SchedulerTests(unittest.TestCase):
         refs = {i.external_ref: i for i in items}
         self.assertIn("recur:weekly-project-watchdog:2026-W49", refs)
         self.assertIn("recur:monthly-postmortem-mine:2026-11", refs)
-        self.assertEqual(refs["recur:weekly-project-watchdog:2026-W49"].board, "projects")
+        self.assertEqual(refs["recur:weekly-project-watchdog:2026-W49"].board, "amy")
+        self.assertEqual(refs["recur:weekly-project-watchdog:2026-W49"].lane, "triage")
         self.assertEqual(refs["recur:monthly-postmortem-mine:2026-11"].lane, "audit")
 
     def test_interval_minutes_deterministic_bucket_and_disabled(self) -> None:

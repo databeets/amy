@@ -146,7 +146,7 @@ class GitHubTests(unittest.TestCase):
         pr10 = refs["gh-pr:acme/core#10:commit111"]
         self.assertEqual(pr10.board, "reviews")
         self.assertEqual(pr10.lane, "brief")
-        self.assertEqual(pr10.type, "pr-review")
+        self.assertEqual(pr10.type, "duty:pr-review")
         self.assertEqual(pr10.source, "https://github.example.com/acme/core/pull/10")
         self.assertIn("api/openapi-v2.yaml", pr10.body)
         self.assertIn("+43/-10", pr10.body)

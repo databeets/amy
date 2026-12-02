@@ -39,6 +39,11 @@ class ConfigTests(unittest.TestCase):
                 "monthly-postmortem-mine",
             ],
         )
+        watchdog = next(r for r in cfg.recurrence if r.id == "weekly-project-watchdog")
+        self.assertEqual(watchdog.board, "amy")
+        self.assertEqual(watchdog.lane, "triage")
+        self.assertEqual(GitHubConfig().card_type, "duty:pr-review")
+        self.assertEqual(cfg.github.card_type, "duty:pr-review")
         self.assertEqual(validate_config(cfg), [])
 
     def test_rejects_plaintext_secrets(self) -> None:

@@ -47,6 +47,25 @@ class KabanClientAndDedupTests(unittest.TestCase):
                 bad_client.create_card("amy", "Should fail")
             self.assertEqual(ctx.exception.status, 401)
 
+    def test_client_strict_v1_accepts_duty_pr_review_without_fallback(self) -> None:
+        state = FakeKabanState(strict_v1=True)
+        with FakeKabanServer(state) as srv:
+            client = KabanClient(srv.base_url, actor="owner")
+            card = client.create_card(
+                "reviews",
+                "PR #41",
+                body="Diff summary",
+                lane="brief",
+                type="duty:pr-review",
+                external_ref="gh-pr:org/repo#41:abc12345",
+            )
+            self.assertEqual(card["lane"], "brief")
+            self.assertEqual(card["type"], "duty:pr-review")
+            create_posts = [
+                req for req in state.requests if req[0] == "POST" and req[1].endswith("/cards")
+            ]
+            self.assertEqual(len(create_posts), 1)
+
     def test_client_compat_fallback_for_strict_v1_server(self) -> None:
         state = FakeKabanState(strict_v1=True)
         with FakeKabanServer(state) as srv:
