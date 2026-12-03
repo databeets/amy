@@ -38,7 +38,7 @@ Choose exactly one primary recommendation:
 - **`reply`**: Owner should send a brief direct response (and then close or wait).
 - **`delegate`**: Route to a specific owning team/tech lead from `ownership.md` (name them explicitly; if ownership is missing from `ownership.md`, flag `[TODO: Clarify owner]`).
 - **`park`**: Low leverage or Non-Goal; recommend moving to `done` (close out) or `waiting` (defer) with no further effort.
-- **`promote`**: Needs deeper structured work on another board — explicitly name the target board (`reviews`, `writing`, `incidents`, `projects`, or `factory`) and the suggested card title/scope.
+- **`promote`**: Needs deeper structured work on another board — explicitly name the target board (`projects`, `reviews`, `writing`, `incidents`, `factory`, `home`, etc.) and specify proposed downstream ticket(s) with target board, title, optional `start_date`/`due_date`/`parent_id`, valid Kaban type (`change`, `note`, or `duty:<name>`), and concise context bullets.
 
 ### Step 3: Draft a Concise Reply (When Applicable)
 If the recommended action is `reply` or `delegate` (or a polite decline for `park`), write a crisp, human-sounding draft (3–6 sentences max) clearly bannered with `DRAFT — DO NOT AUTO-SEND`. Never invent commitments, dates, or approvals the owner has not made.
@@ -64,8 +64,14 @@ Post **one** clean Markdown comment using `kaban card comment "$KABAN_CARD" --te
 ### Rationale
 <2–4 crisp bullets grounded in goals.md and ownership.md. Separate observed facts from assumptions.>
 
+### Proposed Downstream Ticket(s)
+*(Include when recommending `promote` or follow-up work on another board; otherwise write `None.`)*
+1. **Board**: `<target-board>` | **Title**: `<Concise actionable title>` | **Type**: `<change | note | duty:<name>>` *(optional: `start_date: YYYY-MM-DD`, `due_date: YYYY-MM-DD`, `parent_id: <id>`)*
+   - <Concise context bullet grounded in the signal>
+   - <Concrete next step>
+
 ### Next Step
-<Exact 1-line action for the owner when reviewing this card.>
+<Exact 1-line action for the owner when reviewing this card. When proposing downstream ticket(s), note: "Move from `Decide` -> `Create` (optionally with an override comment) so `amy-create` creates the approved ticket(s) and closes this card to `Done`.">
 
 ### Suggested Reply
 > **DRAFT — DO NOT AUTO-SEND**

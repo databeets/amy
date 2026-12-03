@@ -5,7 +5,7 @@ Amy is the starter kit for a **Chief of Staff & Work/Context Factory** built on 
 Where Kaban is the passive system of record (boards, lanes, cards, comments, runs, overview) and `kaban-dispatcher` runs headless agents when cards enter `agent` lanes, **Amy** provides the cognitive and signal-ingestion layers for Principal and Staff engineering work:
 
 1. **Org Brain starter template (`org-brain-template/`)** — a clean, version-controlled Markdown knowledge base (`AGENTS.md`, `goals.md`, `ownership.md`, architecture standards, topology map, ADRs, postmortems, project timelines, and daily ritual logs) that grounds every agent run in your engineering judgment and organizational reality.
-2. **14 portable Agent Skills (`skills/<name>/SKILL.md`)** — standard open Agent Skills compatible with OpenCode, Claude Code, Antigravity, and Pi (including `kaban-hitl` for async human-in-the-loop questions via Kaban), plus `scripts/install-skills.sh` to install them into `kaban-dispatcher`'s flat `<skills_dir>/<name>.md` layout or `.agents/skills/` for interactive rituals.
+2. **15 portable Agent Skills (`skills/<name>/SKILL.md`)** — standard open Agent Skills compatible with OpenCode, Claude Code, Antigravity, and Pi (including `kaban-hitl` for async human-in-the-loop questions via Kaban), plus `scripts/install-skills.sh` to install them into `kaban-dispatcher`'s flat `<skills_dir>/<name>.md` layout or `.agents/skills/` for interactive rituals.
 3. **`amy-inlets` (`inlets/`)** — a zero-dependency Python 3.12+ code-only, read-only signal ingestion and recurrence daemon (Slack, GitHub PR & Schema Radar, ICS Calendar, IMAP Email, and declarative `daily`/`weekly`/`monthly`/`interval_minutes` duty rules) with two-layer `external_ref` deduplication.
 4. **Dispatcher & board bootstrap examples (`examples/`)** — ready-to-adapt `kaban-dispatcher` configs for OpenCode and Claude Code plus a one-command board bootstrap script.
 
@@ -15,7 +15,7 @@ Amy organizes executive and Staff engineering workflows across five Kaban boards
 
 | Board | Purpose | Automated `agent` lanes | Skills |
 | --- | --- | --- | --- |
-| `amy` | Daily Chief of Staff inbox, triage, follow-ups, delegation | `triage` | `amy-triage` *(background)*; `amy-morning`, `amy-evening`, `amy-weekly` *(interactive)* |
+| `amy` | Daily Chief of Staff inbox, triage, delegation, ticket creation (`Inbox -> Triage -> Decide -> Create -> Done`) | `triage`, `create` | `amy-triage` *(background)*; `amy-create` *(background / interactive)*; `amy-morning`, `amy-evening`, `amy-weekly` *(interactive)* |
 | `reviews` | RFC, design doc, and PR reviews with Socratic coaching | `brief`, `critique` | `review-brief`, `review-critique` |
 | `writing` | From raw brain-dump to red-teamed RFC/ADR and multi-altitude comms | `scaffold`, `red-team`, `translate` | `writing-scaffold`, `writing-redteam`, `writing-translate` |
 | `incidents` | Live incident synthesis, postmortem mining, and runbook drift audits | `synthesize`, `audit` | `incident-timeline`, `incident-audit` |
@@ -54,7 +54,7 @@ This creates the `amy`, `reviews`, `writing`, `incidents`, and `projects` boards
 
 ### 3. Install the skills
 
-Install all 14 skills into your `kaban-dispatcher` skills directory (flat `<name>.md` layout) and optionally into your Org Brain's `.agents/skills/` for interactive harness discovery:
+Install all 15 skills into your `kaban-dispatcher` skills directory (flat `<name>.md` layout) and optionally into your Org Brain's `.agents/skills/` for interactive harness discovery:
 
 ```sh
 # Flat layout for kaban-dispatcher (<skills_dir>/<name>.md)
@@ -145,6 +145,7 @@ Open your preferred coding/agent harness (OpenCode, Claude Code, Antigravity, or
 │   ├── amy-evening/SKILL.md
 │   ├── amy-weekly/SKILL.md
 │   ├── amy-triage/SKILL.md
+│   ├── amy-create/SKILL.md
 │   ├── kaban-hitl/SKILL.md
 │   ├── review-brief/SKILL.md
 │   ├── review-critique/SKILL.md
