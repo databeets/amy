@@ -1,5 +1,5 @@
 #!/bin/sh
-# Bootstrap the five Amy + Work/Context Factory boards on a running Kaban server.
+# Bootstrap the six Personal & Work/Context Factory boards on a running Kaban server.
 #
 # Environment variables:
 #   KABAN_URL    Kaban server URL (default: http://127.0.0.1:4180)
@@ -32,6 +32,7 @@ create_board() {
   fi
 }
 
+create_board personal "Personal Work"
 create_board amy "Amy Chief of Staff"
 create_board reviews "Design & PR Reviews"
 create_board writing "Technical Writing & ADRs"

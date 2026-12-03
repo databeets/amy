@@ -11,7 +11,7 @@ Where Kaban is the passive system of record (boards, lanes, cards, comments, run
 
 ## Architecture
 
-Amy organizes executive and Staff engineering workflows across five Kaban boards (alongside an optional `factory` board for code delivery):
+Amy organizes executive and Staff engineering workflows across six Kaban boards (alongside an optional `factory` board for code delivery):
 
 | Board | Purpose | Automated `agent` lanes | Skills |
 | --- | --- | --- | --- |
@@ -43,7 +43,7 @@ git init -b main
 
 Fill in `AGENTS.md` (your architectural taste), `goals.md` (current quarter's top 3–5 goals), and `ownership.md` (teams, domains, services, on-call rotations).
 
-### 2. Bootstrap the five Kaban boards
+### 2. Bootstrap the six Kaban boards
 
 Start `kaban-server` (defaulting here to `http://127.0.0.1:4180`) and run:
 
@@ -51,7 +51,7 @@ Start `kaban-server` (defaulting here to `http://127.0.0.1:4180`) and run:
 KABAN_URL=http://127.0.0.1:4180 KABAN_ACTOR=owner ./examples/bootstrap-boards.sh
 ```
 
-This creates the `amy`, `reviews`, `writing`, `incidents`, and `projects` boards from Kaban's built-in workflow examples.
+This creates the `personal`, `amy`, `reviews`, `writing`, `incidents`, and `projects` boards from Kaban's built-in workflow examples.
 
 ### 3. Install the skills
 
