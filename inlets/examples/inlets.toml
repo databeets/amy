@@ -144,6 +144,30 @@ board = "incidents"
 lane = "active"
 
 # ---------------------------------------------------------------------------
+# Real-Time Slack Action Stream & Snapshot Fetcher (`amy-inlets slack-watch`)
+# Strictly read-only user token: reacts to your own capture/park emojis
+# (`zap` -> `amy://capture`, `pushpin` -> silent park card on `personal/inbox`)
+# and VIP DMs/mentions (`amy://notify`). Zero AI in the listener.
+# ---------------------------------------------------------------------------
+
+[slack_realtime]
+enabled = false
+api_base_url = "https://slack.com/api"
+token_env = "SLACK_USER_TOKEN"
+# token_cmd = ["security", "find-generic-password", "-s", "amy-slack-user-token", "-w"]
+self_user_id = "" # Optional; auto-resolved via auth.test when empty
+capture_emoji = "zap"
+park_emoji = "pushpin"
+vip_user_ids = [] # e.g. ["U01234567"]
+vip_users_file = "" # Optional path (1 user ID per line, `#` comments allowed)
+target_board = "personal"
+park_lane = "inbox"
+poll_interval_seconds = 5
+action_log_path = "" # Defaults to <state_dir>/slack-actions.jsonl when empty
+doc_fetch_cmd = [] # Optional local Markdown scraper command, e.g. ["doc-to-md"]
+# osascript_fallback = false # Optional macOS `osascript` notification fallback when amy://notify fails
+
+# ---------------------------------------------------------------------------
 # GitHub PR & Schema Radar
 # Emits cards only for review requests or PRs touching schema/interface files.
 # ---------------------------------------------------------------------------

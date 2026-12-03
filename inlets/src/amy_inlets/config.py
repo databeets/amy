@@ -144,6 +144,26 @@ class SlackConfig:
 
 
 @dataclass(frozen=True)
+class SlackRealtimeConfig:
+    enabled: bool = False
+    api_base_url: str = "https://slack.com/api"
+    token_env: str | None = "SLACK_USER_TOKEN"
+    token_cmd: tuple[str, ...] = ()
+    self_user_id: str = ""
+    capture_emoji: str = "zap"
+    park_emoji: str = "pushpin"
+    vip_user_ids: tuple[str, ...] = ()
+    vip_users_file: str = ""
+    target_board: str = "personal"
+    park_lane: str = "inbox"
+    poll_interval_seconds: int = 5
+    action_log_path: str = ""
+    doc_fetch_cmd: tuple[str, ...] = ()
+    osascript_fallback: bool = False
+    lookback_seconds: int = 3600
+
+
+@dataclass(frozen=True)
 class GitHubConfig:
     enabled: bool = False
     poll_interval_seconds: int = 300
@@ -216,6 +236,7 @@ class InletsConfig:
     kaban: KabanConfig = field(default_factory=KabanConfig)
     recurrence: tuple[RecurrenceRule, ...] = ()
     slack: SlackConfig = field(default_factory=SlackConfig)
+    slack_realtime: SlackRealtimeConfig = field(default_factory=SlackRealtimeConfig)
     github: GitHubConfig = field(default_factory=GitHubConfig)
     calendar: CalendarConfig = field(default_factory=CalendarConfig)
     email: EmailConfig = field(default_factory=EmailConfig)
@@ -412,6 +433,34 @@ def validate_config(config: InletsConfig) -> list[str]:
             errors.append(
                 "slack: enabled=true requires at least one of poll_saved, poll_dms, or channels"
             )
+
+    # Slack Realtime
+    sr = config.slack_realtime
+    if not _check_http_url(sr.api_base_url):
+        errors.append(f"slack_realtime.api_base_url: invalid URL {sr.api_base_url!r}")
+    if sr.poll_interval_seconds < 1:
+        errors.append("slack_realtime.poll_interval_seconds: must be >= 1")
+    if sr.lookback_seconds < 1:
+        errors.append("slack_realtime.lookback_seconds: must be >= 1")
+    _validate_secret_source(errors, "slack_realtime", sr.token_env, sr.token_cmd)
+    if not sr.capture_emoji.strip(": "):
+        errors.append("slack_realtime.capture_emoji: must not be empty")
+    if not sr.park_emoji.strip(": "):
+        errors.append("slack_realtime.park_emoji: must not be empty")
+    if (
+        sr.capture_emoji.strip(": ")
+        and sr.park_emoji.strip(": ")
+        and sr.capture_emoji.strip(": ") == sr.park_emoji.strip(": ")
+    ):
+        errors.append("slack_realtime: capture_emoji and park_emoji must be distinct")
+    if not sr.target_board.strip():
+        errors.append("slack_realtime.target_board: must not be empty")
+    if not sr.park_lane.strip():
+        errors.append("slack_realtime.park_lane: must not be empty")
+    if sr.doc_fetch_cmd and any(not isinstance(part, str) or not part for part in sr.doc_fetch_cmd):
+        errors.append("slack_realtime.doc_fetch_cmd: command entries must be non-empty strings")
+    if sr.enabled and not (sr.token_env or sr.token_cmd):
+        errors.append("slack_realtime: enabled=true requires token_env or token_cmd")
 
     # GitHub
     if not _check_http_url(config.github.api_base_url):
@@ -729,6 +778,69 @@ def _parse_slack(raw: Any) -> SlackConfig:
     )
 
 
+def _parse_slack_realtime(raw: Any, base_dir: Path | None) -> SlackRealtimeConfig:
+    sec = _as_mapping(raw, "slack_realtime")
+    _reject_plaintext_secrets("slack_realtime", sec)
+    allowed = frozenset(
+        {
+            "enabled",
+            "api_base_url",
+            "token_env",
+            "token_cmd",
+            "self_user_id",
+            "capture_emoji",
+            "park_emoji",
+            "vip_user_ids",
+            "vip_users_file",
+            "target_board",
+            "park_lane",
+            "poll_interval_seconds",
+            "action_log_path",
+            "doc_fetch_cmd",
+            "osascript_fallback",
+            "lookback_seconds",
+        }
+    )
+    _check_known_keys(sec, allowed, "slack_realtime")
+    vip_file_raw = _str_val(sec.get("vip_users_file"), "slack_realtime.vip_users_file", "").strip()
+    vip_users_file = str(_resolve_path(vip_file_raw, base_dir)) if vip_file_raw else ""
+    log_raw = _str_val(sec.get("action_log_path"), "slack_realtime.action_log_path", "").strip()
+    action_log_path = str(_resolve_path(log_raw, base_dir)) if log_raw else ""
+
+    return SlackRealtimeConfig(
+        enabled=_bool_val(sec.get("enabled"), "slack_realtime.enabled", False),
+        api_base_url=_str_val(
+            sec.get("api_base_url"), "slack_realtime.api_base_url", "https://slack.com/api"
+        ).rstrip("/"),
+        token_env=_str_or_none(sec.get("token_env"), "slack_realtime.token_env")
+        if "token_env" in sec
+        else "SLACK_USER_TOKEN",
+        token_cmd=_str_tuple(sec.get("token_cmd"), "slack_realtime.token_cmd"),
+        self_user_id=_str_val(sec.get("self_user_id"), "slack_realtime.self_user_id", "").strip(),
+        capture_emoji=_str_val(
+            sec.get("capture_emoji"), "slack_realtime.capture_emoji", "zap"
+        ).strip(":"),
+        park_emoji=_str_val(sec.get("park_emoji"), "slack_realtime.park_emoji", "pushpin").strip(
+            ":"
+        ),
+        vip_user_ids=_str_tuple(sec.get("vip_user_ids"), "slack_realtime.vip_user_ids"),
+        vip_users_file=vip_users_file,
+        target_board=_str_val(sec.get("target_board"), "slack_realtime.target_board", "personal"),
+        park_lane=_str_val(sec.get("park_lane"), "slack_realtime.park_lane", "inbox"),
+        poll_interval_seconds=_int_val(
+            sec.get("poll_interval_seconds"), "slack_realtime.poll_interval_seconds", 5
+        ),
+        action_log_path=action_log_path,
+        doc_fetch_cmd=_str_tuple(sec.get("doc_fetch_cmd"), "slack_realtime.doc_fetch_cmd"),
+        osascript_fallback=_bool_val(
+            sec.get("osascript_fallback"), "slack_realtime.osascript_fallback", False
+        ),
+        lookback_seconds=_int_val(
+            sec.get("lookback_seconds"), "slack_realtime.lookback_seconds", 3600
+        ),
+    )
+
+
 def _parse_github(raw: Any) -> GitHubConfig:
     sec = _as_mapping(raw, "github")
     _reject_plaintext_secrets("github", sec)
@@ -894,6 +1006,7 @@ def parse_config_dict(
             "kaban",
             "recurrence",
             "slack",
+            "slack_realtime",
             "github",
             "calendar",
             "email",
@@ -936,6 +1049,7 @@ def parse_config_dict(
         kaban=kaban,
         recurrence=_parse_recurrence(data.get("recurrence")),
         slack=_parse_slack(data.get("slack")),
+        slack_realtime=_parse_slack_realtime(data.get("slack_realtime"), base_dir),
         github=_parse_github(data.get("github")),
         calendar=_parse_calendar(data.get("calendar"), base_dir),
         email=_parse_email(data.get("email")),

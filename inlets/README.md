@@ -24,6 +24,7 @@
 | --- | --- | --- | --- |
 | `scheduler` | Declarative TOML rules (`daily`, `weekly`, `monthly`, `interval_minutes`) | `amy` (`inbox`), `incidents` (`active`) (configurable) | `recur:<rule_id>:<YYYY-MM-DD\|YYYY-Www\|YYYY-MM>` |
 | `slack` | Read-only Web API (`stars.list`, DMs, mentions, opt-in channels) + Socket Mode normalizer | `amy` (`inbox`), `reviews` (`inbox`), `incidents` (`active`) | `slack:<channel_id>:<ts>` |
+| `slack_realtime` | Real-time self-reaction & VIP DM/mention action stream (`slack-watch`) + thread/doc snapshot (`slack-snapshot`) | `amy://capture`, `personal` (`inbox`, `type = "duty:parked"`), `amy://notify` | `slack-action:<action>:<channel_id>:<ts>` / `slack-park:<channel_id>:<ts>` |
 | `github` | REST API (or `gh api`) for review requests + schema/interface file radar | `reviews` (`inbox`, `type = "duty:pr-review"`) | `gh-pr:<owner>/<repo>#<number>` *(or `:<head_sha>` with `dedup_per_sha = true`)* |
 | `calendar` | Read-only ICS URLs or local `.ics` files (RFC 5545 parser) | `amy` (`inbox`, with `due_date`) | `cal:<uid>:<YYYY-MM-DD>` |
 | `email` | Read-only IMAP (`readonly=True`, `BODY.PEEK[]`) | `amy` (`inbox`) | `mail:<normalized-message-id>` |
@@ -61,6 +62,12 @@ Or install as an editable CLI tool (`uv tool install --editable ./inlets` or `pi
   - `--dry-run`: Poll read-only and log exact cards that would be created without mutating Kaban or writing `dedup.db`.
   - `--inlet <name>`: Restrict execution to one or more inlets (`scheduler`, `slack`, `github`, `calendar`, `email`).
 - `amy-inlets status --config <path> [--json]`: Inspect `dedup.db` card counts by board/inlet and the latest run status per inlet.
+- `amy-inlets slack-watch --config <path> [--once] [--dry-run] [--replay <jsonl>]`: Poll read-only Slack user reactions (`reactions.list`) and VIP DMs (`conversations.list` / `conversations.history`) or replay a recorded `slack-actions.jsonl` stream deterministically:
+  - Self reaction matching `capture_emoji` (default `zap`) -> opens `amy://capture?link=...&channel=...&ts=...&preview=...`.
+  - Self reaction matching `park_emoji` (default `pushpin`) -> fetches full thread + optional linked docs and creates a silent `duty:parked` card on `target_board`/`park_lane` (default `personal`/`inbox`).
+  - VIP DM/mention from `vip_user_ids` / `vip_users_file` -> triggers `amy://notify?title=...&body=...&link=...` (with optional macOS `osascript` fallback).
+  - Strictly enforces `reacting_user == self_user_id`, deduplicates on `slack-action:<action>:<channel_id>:<ts>`, and appends accepted events to `<state_dir>/slack-actions.jsonl`.
+- `amy-inlets slack-snapshot --link <permalink> --config <path> [--json]`: Deterministically fetch a Slack message/thread snapshot (`conversations.replies` with `conversations.history` fallback and cached `users.info` display names), extract linked URLs (flagging Google Docs), optionally invoke `doc_fetch_cmd`, and print self-contained Markdown or JSON.
 
 ## Service Templates
 

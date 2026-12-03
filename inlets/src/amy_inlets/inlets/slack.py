@@ -22,6 +22,7 @@ ALLOWED_SLACK_METHODS: frozenset[str] = frozenset(
     {
         "auth.test",
         "stars.list",
+        "reactions.list",
         "conversations.list",
         "conversations.info",
         "conversations.history",
@@ -160,24 +161,82 @@ class SlackApiClient:
         )
 
     def get_history(
-        self, channel_id: str, *, oldest: float | None = None, limit: int = 100
+        self,
+        channel_id: str,
+        *,
+        oldest: float | None = None,
+        latest: str | None = None,
+        inclusive: bool = False,
+        limit: int = 100,
     ) -> list[dict[str, Any]]:
         params: dict[str, Any] = {"channel": channel_id, "limit": limit}
         if oldest is not None:
             params["oldest"] = f"{oldest:.6f}"
+        if latest is not None:
+            params["latest"] = latest
+        if inclusive:
+            params["inclusive"] = "true"
         resp = self.call("conversations.history", params)
         msgs = resp.get("messages") or []
         return [m for m in msgs if isinstance(m, dict)]
 
     def get_replies(
-        self, channel_id: str, thread_ts: str, *, limit: int = 25
+        self,
+        channel_id: str,
+        thread_ts: str,
+        *,
+        limit: int = 25,
+        cursor: str | None = None,
     ) -> list[dict[str, Any]]:
-        resp = self.call(
-            "conversations.replies",
-            {"channel": channel_id, "ts": thread_ts, "limit": limit},
-        )
+        params: dict[str, Any] = {"channel": channel_id, "ts": thread_ts, "limit": limit}
+        if cursor is not None:
+            params["cursor"] = cursor
+        resp = self.call("conversations.replies", params)
         msgs = resp.get("messages") or []
         return [m for m in msgs if isinstance(m, dict)]
+
+    def get_user_info(self, user_id: str) -> dict[str, Any] | None:
+        if not user_id:
+            return None
+        try:
+            resp = self.call("users.info", {"user": user_id})
+        except SlackApiError:
+            return None
+        user = resp.get("user")
+        return user if isinstance(user, dict) else None
+
+    def list_reactions(
+        self,
+        user_id: str,
+        *,
+        count: int = 100,
+        max_pages: int = 5,
+    ) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        cursor: str | None = None
+        page = 1
+        while page <= max_pages:
+            params: dict[str, Any] = {"user": user_id, "count": count}
+            if cursor:
+                params["cursor"] = cursor
+            else:
+                params["page"] = page
+            resp = self.call("reactions.list", params)
+            batch = resp.get("items") or []
+            if isinstance(batch, list):
+                items.extend(entry for entry in batch if isinstance(entry, dict))
+            meta = resp.get("response_metadata")
+            next_cursor = meta.get("next_cursor") if isinstance(meta, dict) else ""
+            if isinstance(next_cursor, str) and next_cursor:
+                cursor = next_cursor
+                page += 1
+                continue
+            paging = resp.get("paging")
+            pages = paging.get("pages", 1) if isinstance(paging, dict) else 1
+            if page >= int(pages):
+                break
+            page += 1
+        return items
 
     def get_permalink(self, channel_id: str, message_ts: str) -> str | None:
         try:

@@ -1,4 +1,4 @@
-"""Command-line interface for `amy-inlets` (`run`, `validate`, `status`)."""
+"""Command-line interface for `amy-inlets` (`run`, `validate`, `status`, `slack-*`)."""
 
 from __future__ import annotations
 
@@ -10,9 +10,18 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from amy_inlets import __version__
-from amy_inlets.config import ConfigError, SecretError, load_config, validate_config
-from amy_inlets.daemon import INLET_NAMES, InletDaemon
+from amy_inlets.config import ConfigError, SecretError, load_config, resolve_secret, validate_config
+from amy_inlets.daemon import INLET_NAMES, InletDaemon, build_kaban_client
 from amy_inlets.dedup import DedupStore
+from amy_inlets.inlets.slack import SlackApiClient, SlackApiError
+from amy_inlets.slack_realtime import (
+    SlackActionDispatcher,
+    SlackRealtimePoller,
+    SlackRealtimeWatcher,
+    default_action_log_path,
+    replay_action_log,
+)
+from amy_inlets.slack_snapshot import fetch_thread_snapshot, parse_slack_permalink
 
 
 def _configure_logging(level_name: str) -> None:
@@ -66,6 +75,41 @@ def build_parser() -> argparse.ArgumentParser:
     status_p.add_argument("--config", required=True, help="Path to inlets.toml (or .yaml).")
     status_p.add_argument("--json", action="store_true", help="Emit JSON status output.")
 
+    sw_p = subparsers.add_parser(
+        "slack-watch",
+        help="Run deterministic real-time Slack action stream poller/dispatcher or replay log.",
+    )
+    sw_p.add_argument("--config", required=True, help="Path to inlets.toml (or .yaml).")
+    sw_p.add_argument(
+        "--once",
+        action="store_true",
+        help="Poll once, dispatch actions, and exit.",
+    )
+    sw_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Log intended actions without launching URLs, creating cards, or updating state.",
+    )
+    sw_p.add_argument(
+        "--replay",
+        default=None,
+        help="Replay recorded JSONL Slack action records from path instead of polling.",
+    )
+    sw_p.add_argument(
+        "--log-level",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+        default=None,
+        help="Override configured log level.",
+    )
+
+    ss_p = subparsers.add_parser(
+        "slack-snapshot",
+        help="Fetch a deterministic Slack thread & linked document snapshot for a permalink.",
+    )
+    ss_p.add_argument("--link", required=True, help="Slack message or thread permalink URL.")
+    ss_p.add_argument("--config", required=True, help="Path to inlets.toml (or .yaml).")
+    ss_p.add_argument("--json", action="store_true", help="Emit JSON snapshot output.")
+
     return parser
 
 
@@ -88,6 +132,7 @@ def _cmd_validate(config_path: str) -> int:
         for name, flag in (
             ("scheduler", any(r.enabled for r in cfg.recurrence)),
             ("slack", cfg.slack.enabled),
+            ("slack_realtime", cfg.slack_realtime.enabled),
             ("github", cfg.github.enabled),
             ("calendar", cfg.calendar.enabled),
             ("email", cfg.email.enabled),
@@ -172,6 +217,130 @@ def _cmd_run(
         daemon.close()
 
 
+def _cmd_slack_watch(
+    config_path: str,
+    *,
+    once: bool,
+    dry_run: bool,
+    replay_path: str | None,
+    log_level_override: str | None,
+) -> int:
+    try:
+        cfg = load_config(config_path, validate=True)
+    except ConfigError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
+
+    _configure_logging(log_level_override or cfg.log_level)
+
+    sr = cfg.slack_realtime
+    try:
+        token = resolve_secret(
+            env_name=sr.token_env,
+            cmd=sr.token_cmd,
+            required=replay_path is None,
+            label="slack_realtime.token",
+        )
+        kaban_client = build_kaban_client(cfg)
+    except SecretError as exc:
+        print(f"Secret resolution error: {exc}", file=sys.stderr)
+        return 2
+
+    slack_client = SlackApiClient(token, base_url=sr.api_base_url) if token else None
+    with DedupStore(cfg.state_dir / "dedup.db", read_only=dry_run) as store:
+        dispatcher = SlackActionDispatcher(
+            sr,
+            store,
+            kaban_client=kaban_client,
+            slack_client=slack_client,
+            action_log_path=default_action_log_path(cfg),
+            dry_run=dry_run,
+        )
+        if replay_path is not None:
+            try:
+                stats = replay_action_log(replay_path, dispatcher)
+            except (FileNotFoundError, ValueError) as exc:
+                print(f"Replay error: {exc}", file=sys.stderr)
+                return 2
+            return 1 if not stats.ok else 0
+
+        assert slack_client is not None
+        poller = SlackRealtimePoller(sr, client=slack_client)
+        watcher = SlackRealtimeWatcher(
+            poller,
+            dispatcher,
+            poll_interval_seconds=sr.poll_interval_seconds,
+        )
+        if once:
+            try:
+                stats = watcher.run_once()
+            except (ConfigError, SlackApiError) as exc:
+                print(f"Slack watch error: {exc}", file=sys.stderr)
+                return 1
+            return 1 if not stats.ok else 0
+        return watcher.run_forever()
+
+
+def _cmd_slack_snapshot(config_path: str, *, link: str, as_json: bool) -> int:
+    try:
+        cfg = load_config(config_path, validate=True)
+    except ConfigError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        parsed = parse_slack_permalink(link)
+    except ValueError as exc:
+        print(f"Invalid Slack permalink: {exc}", file=sys.stderr)
+        return 2
+
+    sr = cfg.slack_realtime
+    try:
+        token = resolve_secret(
+            env_name=sr.token_env,
+            cmd=sr.token_cmd,
+            required=False,
+            label="slack_realtime.token",
+        )
+        api_base_url = sr.api_base_url
+        if not token and (cfg.slack.token_env or cfg.slack.token_cmd):
+            token = resolve_secret(
+                env_name=cfg.slack.token_env,
+                cmd=cfg.slack.token_cmd,
+                required=False,
+                label="slack.token",
+            )
+            api_base_url = cfg.slack.api_base_url
+        if not token:
+            resolve_secret(
+                env_name=sr.token_env,
+                cmd=sr.token_cmd,
+                required=True,
+                label="slack_realtime.token",
+            )
+    except SecretError as exc:
+        print(f"Secret resolution error: {exc}", file=sys.stderr)
+        return 2
+
+    assert token is not None
+    client = SlackApiClient(token, base_url=api_base_url)
+    try:
+        snapshot = fetch_thread_snapshot(
+            client,
+            parsed,
+            doc_fetch_cmd=sr.doc_fetch_cmd,
+        )
+    except SlackApiError as exc:
+        print(f"Slack API error: {exc}", file=sys.stderr)
+        return 1
+
+    if as_json:
+        print(json.dumps(snapshot.to_dict(), indent=2))
+    else:
+        print(snapshot.render_markdown())
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -187,6 +356,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             dry_run=bool(args.dry_run),
             inlets=args.inlet,
             log_level_override=args.log_level,
+        )
+    if args.command == "slack-watch":
+        return _cmd_slack_watch(
+            args.config,
+            once=bool(args.once),
+            dry_run=bool(args.dry_run),
+            replay_path=args.replay,
+            log_level_override=args.log_level,
+        )
+    if args.command == "slack-snapshot":
+        return _cmd_slack_snapshot(
+            args.config,
+            link=args.link,
+            as_json=bool(args.json),
         )
     parser.error(f"unknown command: {args.command}")
     return 2
