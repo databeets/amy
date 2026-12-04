@@ -5,9 +5,10 @@ Amy is the starter kit for a **Chief of Staff & Work/Context Factory** built on 
 Where Kaban is the passive system of record (boards, lanes, cards, comments, runs, overview) and `kaban-dispatcher` runs headless agents when cards enter `agent` lanes, **Amy** provides the cognitive and signal-ingestion layers for Principal and Staff engineering work:
 
 1. **Org Brain starter template (`org-brain-template/`)** — a clean, version-controlled Markdown knowledge base (`AGENTS.md`, `goals.md`, `ownership.md`, architecture standards, topology map, ADRs, postmortems, project timelines, and daily ritual logs) that grounds every agent run in your engineering judgment and organizational reality.
-2. **16 portable Agent Skills (`skills/<name>/SKILL.md`)** — standard open Agent Skills compatible with OpenCode, Claude Code, Antigravity, and Pi (including `amy-capture` for self-contained Slack thread capture and `kaban-hitl` for async human-in-the-loop questions via Kaban), plus `scripts/install-skills.sh` to install them into `kaban-dispatcher`'s flat `<skills_dir>/<name>.md` layout or `.agents/skills/` for interactive rituals.
+2. **21 portable Agent Skills (`skills/<name>/SKILL.md`)** — standard open Agent Skills compatible with OpenCode, Claude Code, Antigravity, and Pi (including `amy-capture`, `kaban-hitl`, and the 5 `doc-*` document workflow skills), plus `scripts/install-skills.sh` to install them into `kaban-dispatcher`'s flat `<skills_dir>/<name>.md` layout or `.agents/skills/` for interactive rituals, and `scripts/preflight-amy-docs.sh` for CLI preflight checks.
 3. **`amy-inlets` (`inlets/`)** — a zero-dependency Python 3.12+ code-only, read-only signal ingestion and recurrence daemon (batch Slack/GitHub/ICS Calendar/IMAP Email/declarative duty rules, plus real-time `slack-watch` action stream & deterministic `slack-snapshot` thread/doc fetcher) with two-layer `external_ref` deduplication.
-4. **Dispatcher & board bootstrap examples (`examples/`)** — ready-to-adapt `kaban-dispatcher` configs for OpenCode and Claude Code plus a one-command board bootstrap script.
+4. **`amy-docs` (`docs-cli/`)** — a zero-dependency Python 3.12+ CLI for deterministic Markdown-first document review & writing packages (`reviews/YYYY-MM-DD-<slug>/`, `writing/YYYY-MM-DD-<slug>/`, immutable `rounds/NN/`, GitHub/Confluence/2-tier Google Docs adapters, depth-1 context & prior-review memory, derived `INDEX.json`/`INDEX.md`, package validator, and 3-way `sync-merge` Patch Change Lists).
+5. **Dispatcher, board bootstrap & Homebrew bundle (`examples/`, `Brewfile`)** — ready-to-adapt `kaban-dispatcher` configs for OpenCode and Claude Code, a one-command board bootstrap script, and a `Brewfile` for `databeets/tap` tooling.
 
 ## Architecture
 
@@ -16,8 +17,8 @@ Amy organizes executive and Staff engineering workflows across six Kaban boards 
 | Board | Purpose | Automated `agent` lanes | Skills |
 | --- | --- | --- | --- |
 | `amy` | Daily Chief of Staff inbox, triage, delegation, ticket creation (`Inbox -> Triage -> Decide -> Create -> Done`) | `triage`, `create` | `amy-triage` *(background)*; `amy-create` *(background / interactive)*; `amy-morning`, `amy-evening`, `amy-weekly` *(interactive)* |
-| `reviews` | RFC, design doc, and PR reviews with Socratic coaching | `brief`, `critique` | `review-brief`, `review-critique` |
-| `writing` | From raw brain-dump to red-teamed RFC/ADR and multi-altitude comms | `scaffold`, `red-team`, `translate` | `writing-scaffold`, `writing-redteam`, `writing-translate` |
+| `reviews` | RFC, design doc, and PR reviews with Socratic coaching | `brief`, `critique` | `review-brief`, `review-critique`; `doc-fetch`, `doc-refresh`, `doc-evaluate`, `doc-scratchpad`, `doc-close` *(package workflow)* |
+| `writing` | From raw brain-dump to red-teamed RFC/ADR and multi-altitude comms | `scaffold`, `red-team`, `translate` | `writing-scaffold`, `writing-redteam`, `writing-translate`; `doc-fetch`, `doc-close` *(package workflow)* |
 | `incidents` | Live incident synthesis, postmortem mining, and runbook drift audits | `synthesize`, `audit` | `incident-timeline`, `incident-audit` |
 | `projects` | Multi-milestone project planning, dependency DAGs, Gantt timelines, and health check-ins | `plan`, `check-in` | `project-plan`, `project-check` |
 | `personal` | Personal to-do backlog, silent Slack parks, and quick Slack thread capture (`Inbox -> Backlog -> Up Next -> In Progress -> Waiting -> Done`) | — *(app / interactive capture)* | `amy-capture` |
@@ -55,7 +56,7 @@ This creates the `personal`, `amy`, `reviews`, `writing`, `incidents`, and `proj
 
 ### 3. Install the skills
 
-Install all 16 skills into your `kaban-dispatcher` skills directory (flat `<name>.md` layout) and optionally into your Org Brain's `.agents/skills/` for interactive harness discovery:
+Install all 21 skills into your `kaban-dispatcher` skills directory (flat `<name>.md` layout) and optionally into your Org Brain's `.agents/skills/` for interactive harness discovery:
 
 ```sh
 # Flat layout for kaban-dispatcher (<skills_dir>/<name>.md)
@@ -102,7 +103,19 @@ PYTHONPATH=inlets/src python3 -m amy_inlets slack-watch --config /path/to/amy-in
 PYTHONPATH=inlets/src python3 -m amy_inlets slack-snapshot --link "https://workspace.slack.com/archives/C123/p1700000000123456" --config /path/to/amy-inlets/inlets.toml --json
 ```
 
-### 6. Run interactive rituals & HITL sessions
+### 6. Configure and run `amy-docs` (Document Review & Writing Packages)
+
+Install the Homebrew dependencies from `Brewfile` and install `amy-docs` (`docs-cli/`):
+
+```sh
+brew bundle
+pip install --no-deps -e ./docs-cli   # or: uv tool install ./docs-cli
+./scripts/preflight-amy-docs.sh
+```
+
+See [docs-cli/README.md](docs-cli/README.md) for the full package contract and CLI reference (`fetch`, `refresh`, `pack-gdoc`, `validate`, `index`, `close`, `init-writing`, `sync-merge`, `doctor`).
+
+### 7. Run interactive rituals & HITL sessions
 
 Open your preferred coding/agent harness (OpenCode, Claude Code, Antigravity, or Pi) in `/path/to/org-brain` with `kaban` CLI or `kaban mcp --all-boards` available, and invoke:
 
@@ -115,8 +128,29 @@ Open your preferred coding/agent harness (OpenCode, Claude Code, Antigravity, or
 
 ```text
 .
+├── Brewfile
 ├── LICENSE
 ├── README.md
+├── docs-cli/
+│   ├── README.md
+│   ├── pyproject.toml
+│   ├── src/amy_docs/
+│   │   ├── cli.py
+│   │   ├── contract.py
+│   │   ├── doctor.py
+│   │   ├── indexer.py
+│   │   ├── lifecycle.py
+│   │   ├── manifest_yaml.py
+│   │   ├── references.py
+│   │   ├── validator.py
+│   │   ├── writing_sync.py
+│   │   └── adapters/
+│   │       ├── base.py
+│   │       ├── confluence.py
+│   │       ├── confluence_md.py
+│   │       ├── gdocs.py
+│   │       └── github.py
+│   └── tests/
 ├── org-brain-template/
 │   ├── AGENTS.md
 │   ├── goals.md
@@ -158,6 +192,11 @@ Open your preferred coding/agent harness (OpenCode, Claude Code, Antigravity, or
 │   ├── amy-weekly/SKILL.md
 │   ├── amy-triage/SKILL.md
 │   ├── amy-create/SKILL.md
+│   ├── doc-close/SKILL.md
+│   ├── doc-evaluate/SKILL.md
+│   ├── doc-fetch/SKILL.md
+│   ├── doc-refresh/SKILL.md
+│   ├── doc-scratchpad/SKILL.md
 │   ├── kaban-hitl/SKILL.md
 │   ├── review-brief/SKILL.md
 │   ├── review-critique/SKILL.md
@@ -173,7 +212,8 @@ Open your preferred coding/agent harness (OpenCode, Claude Code, Antigravity, or
 │   ├── kaban-dispatcher.claude.toml
 │   └── kaban-dispatcher.opencode.toml
 └── scripts/
-    └── install-skills.sh
+    ├── install-skills.sh
+    └── preflight-amy-docs.sh
 ```
 
 ## Companion Releases
