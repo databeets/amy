@@ -1,0 +1,799 @@
+"""Pluggable Slack channel backends (Web API and Streamable HTTP MCP) with channel lock."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import logging
+import re
+import threading
+import urllib.error
+import urllib.request
+from collections.abc import Mapping
+from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlencode
+
+from amy_inlets import __version__
+from amy_inlets.config import SlackMcpToolsConfig
+from amy_inlets.inlets.base import DEFAULT_USER_AGENT
+
+logger = logging.getLogger(__name__)
+
+_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_PLAIN_BRACKET_MSG_RE = re.compile(r"^\[(\d+\.\d+)\]\s+([^:\s]+)\s*:\s*(.*)$")
+_PLAIN_PIPE_MSG_RE = re.compile(r"^(\d+\.\d+)\s*\|\s*([^|]+?)\s*\|\s*(.*)$")
+_URL_RE = re.compile(r"https?://[^\s<>\"']+")
+
+
+class SlackBackendError(Exception):
+    """Raised when a Slack Web API or MCP backend call fails."""
+
+
+def fallback_slack_permalink(
+    channel_id: str,
+    message_ts: str,
+    *,
+    thread_ts: str | None = None,
+    workspace_domain: str | None = None,
+) -> str:
+    """Build a standard Slack archive permalink when `chat.getPermalink` is unavailable."""
+    ts_digits = message_ts.replace(".", "")
+    host = f"{workspace_domain}.slack.com" if workspace_domain else "slack.com"
+    url = f"https://{host}/archives/{channel_id}/p{ts_digits}"
+    if thread_ts and thread_ts != message_ts:
+        url += "?" + urlencode({"thread_ts": thread_ts})
+    return url
+
+
+def _normalize_emoji(emoji: str) -> str:
+    cleaned = emoji.strip(":").strip()
+    if not cleaned:
+        raise ValueError("Slack reaction emoji name must not be empty")
+    return cleaned
+
+
+def _assert_write_allowed(allowed_channel_id: str | None, channel_id: str) -> None:
+    if not allowed_channel_id or channel_id != allowed_channel_id:
+        raise PermissionError(
+            f"Slack write operation blocked: channel {channel_id!r} is outside "
+            f"allowed channel {allowed_channel_id!r}"
+        )
+
+
+@runtime_checkable
+class SlackChannelBackend(Protocol):
+    """Protocol implemented by pluggable Slack channel backends."""
+
+    def get_channel_history(
+        self,
+        channel_id: str,
+        *,
+        oldest: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]: ...
+
+    def get_permalink(self, channel_id: str, message_ts: str) -> str: ...
+
+    def get_thread_replies(self, channel_id: str, thread_ts: str) -> list[dict[str, Any]]: ...
+
+    def add_reaction(self, channel_id: str, message_ts: str, emoji: str) -> None: ...
+
+    def remove_reaction(self, channel_id: str, message_ts: str, emoji: str) -> None: ...
+
+    def post_thread_reply(self, channel_id: str, thread_ts: str, text: str) -> str | None: ...
+
+
+class SlackWebApiBackend:
+    """Direct Slack Web API backend with strict single-channel write enforcement."""
+
+    def __init__(
+        self,
+        token: str,
+        *,
+        allowed_channel_id: str | None = None,
+        base_url: str = "https://slack.com/api",
+        timeout: float = 15.0,
+        workspace_domain: str | None = None,
+    ) -> None:
+        self._token = token
+        self.allowed_channel_id = (allowed_channel_id or "").strip()
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self.workspace_domain = workspace_domain
+
+    def __repr__(self) -> str:
+        return (
+            f"SlackWebApiBackend({self.base_url!r}, allowed_channel_id={self.allowed_channel_id!r})"
+        )
+
+    def _request_json(
+        self,
+        method_name: str,
+        *,
+        http_method: str,
+        params: Mapping[str, Any] | None = None,
+        body: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        url = f"{self.base_url}/{method_name}"
+        if params:
+            query = {k: str(v) for k, v in params.items() if v is not None}
+            if query:
+                url += "?" + urlencode(query)
+
+        headers: dict[str, str] = {
+            "Accept": "application/json",
+            "User-Agent": DEFAULT_USER_AGENT,
+        }
+        if self._token:
+            headers["Authorization"] = f"Bearer {self._token}"
+
+        raw_body: bytes | None = None
+        if body is not None:
+            raw_body = json.dumps(dict(body), ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+
+        req = urllib.request.Request(url, data=raw_body, headers=headers, method=http_method)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                status = getattr(resp, "status", 200)
+                raw = resp.read(_MAX_RESPONSE_BYTES)
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            with contextlib.suppress(OSError):
+                detail = exc.read(1024).decode("utf-8", errors="replace").strip()
+            suffix = f": {detail}" if detail else ""
+            raise SlackBackendError(
+                f"Slack {method_name} failed with HTTP {exc.code}{suffix}"
+            ) from None
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            raise SlackBackendError(f"Slack {method_name} failed: {exc}") from None
+
+        if not 200 <= status < 300:
+            raise SlackBackendError(f"Slack {method_name} failed with HTTP {status}")
+
+        try:
+            parsed = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise SlackBackendError(f"Slack {method_name} returned invalid JSON: {exc}") from None
+        if not isinstance(parsed, dict):
+            raise SlackBackendError(f"Slack {method_name} returned non-object payload")
+        return parsed
+
+    def get_channel_history(
+        self,
+        channel_id: str,
+        *,
+        oldest: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        params: dict[str, Any] = {"channel": channel_id, "limit": limit}
+        if oldest is not None:
+            params["oldest"] = oldest
+        data = self._request_json("conversations.history", http_method="GET", params=params)
+        if not data.get("ok"):
+            raise SlackBackendError(
+                f"Slack conversations.history failed: {data.get('error', 'unknown_error')}"
+            )
+        msgs = data.get("messages") or []
+        return [m for m in msgs if isinstance(m, dict)]
+
+    def get_permalink(self, channel_id: str, message_ts: str) -> str:
+        try:
+            data = self._request_json(
+                "chat.getPermalink",
+                http_method="GET",
+                params={"channel": channel_id, "message_ts": message_ts},
+            )
+        except SlackBackendError as exc:
+            logger.debug("chat.getPermalink failed for %s/%s: %s", channel_id, message_ts, exc)
+            return fallback_slack_permalink(
+                channel_id, message_ts, workspace_domain=self.workspace_domain
+            )
+        if data.get("ok"):
+            link = data.get("permalink")
+            if isinstance(link, str) and link.strip():
+                return link.strip()
+        return fallback_slack_permalink(
+            channel_id, message_ts, workspace_domain=self.workspace_domain
+        )
+
+    def get_thread_replies(self, channel_id: str, thread_ts: str) -> list[dict[str, Any]]:
+        messages: list[dict[str, Any]] = []
+        cursor: str | None = None
+        for _ in range(5):
+            params: dict[str, Any] = {"channel": channel_id, "ts": thread_ts, "limit": 100}
+            if cursor:
+                params["cursor"] = cursor
+            data = self._request_json("conversations.replies", http_method="GET", params=params)
+            if not data.get("ok"):
+                raise SlackBackendError(
+                    f"Slack conversations.replies failed: {data.get('error', 'unknown_error')}"
+                )
+            batch = data.get("messages") or []
+            if isinstance(batch, list):
+                messages.extend(m for m in batch if isinstance(m, dict))
+            meta = data.get("response_metadata")
+            next_cursor = meta.get("next_cursor") if isinstance(meta, dict) else ""
+            if not isinstance(next_cursor, str) or not next_cursor:
+                break
+            cursor = next_cursor
+        return messages
+
+    def add_reaction(self, channel_id: str, message_ts: str, emoji: str) -> None:
+        _assert_write_allowed(self.allowed_channel_id, channel_id)
+        name = _normalize_emoji(emoji)
+        data = self._request_json(
+            "reactions.add",
+            http_method="POST",
+            body={"channel": channel_id, "timestamp": message_ts, "name": name},
+        )
+        if data.get("ok"):
+            return
+        err = str(data.get("error") or "unknown_error")
+        if err == "already_reacted":
+            logger.debug("Reaction :%s: already present on %s/%s", name, channel_id, message_ts)
+            return
+        raise SlackBackendError(f"Slack reactions.add failed: {err}")
+
+    def remove_reaction(self, channel_id: str, message_ts: str, emoji: str) -> None:
+        _assert_write_allowed(self.allowed_channel_id, channel_id)
+        name = _normalize_emoji(emoji)
+        data = self._request_json(
+            "reactions.remove",
+            http_method="POST",
+            body={"channel": channel_id, "timestamp": message_ts, "name": name},
+        )
+        if data.get("ok"):
+            return
+        err = str(data.get("error") or "unknown_error")
+        if err == "no_reaction":
+            logger.debug("Reaction :%s: already absent on %s/%s", name, channel_id, message_ts)
+            return
+        raise SlackBackendError(f"Slack reactions.remove failed: {err}")
+
+    def post_thread_reply(self, channel_id: str, thread_ts: str, text: str) -> str | None:
+        _assert_write_allowed(self.allowed_channel_id, channel_id)
+        data = self._request_json(
+            "chat.postMessage",
+            http_method="POST",
+            body={"channel": channel_id, "thread_ts": thread_ts, "text": text},
+        )
+        if not data.get("ok"):
+            raise SlackBackendError(
+                f"Slack chat.postMessage failed: {data.get('error', 'unknown_error')}"
+            )
+        ts_val = data.get("ts")
+        if isinstance(ts_val, str) and ts_val.strip():
+            return ts_val.strip()
+        msg = data.get("message")
+        if isinstance(msg, Mapping):
+            nested_ts = msg.get("ts")
+            if isinstance(nested_ts, str) and nested_ts.strip():
+                return nested_ts.strip()
+        return None
+
+
+def _parse_sse_jsonrpc(raw_text: str, request_id: int | None) -> dict[str, Any] | None:
+    """Parse SSE (`text/event-stream`) payload into the matching JSON-RPC 2.0 object."""
+    events: list[str] = []
+    data_lines: list[str] = []
+
+    for raw_line in raw_text.splitlines():
+        line = raw_line.rstrip("\r")
+        if line == "":
+            if data_lines:
+                events.append("\n".join(data_lines))
+                data_lines = []
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("data:"):
+            val = line[5:]
+            if val.startswith(" "):
+                val = val[1:]
+            data_lines.append(val)
+
+    if data_lines:
+        events.append("\n".join(data_lines))
+
+    candidates: list[dict[str, Any]] = []
+    for event_data in events:
+        stripped = event_data.strip()
+        if not stripped or stripped == "[DONE]":
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            candidates.append(parsed)
+        elif isinstance(parsed, list):
+            candidates.extend(item for item in parsed if isinstance(item, dict))
+
+    if request_id is not None:
+        for obj in candidates:
+            if obj.get("id") == request_id:
+                return obj
+    for obj in candidates:
+        if "result" in obj or "error" in obj:
+            return obj
+    return candidates[0] if candidates else None
+
+
+def _extract_error_text(result: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    content = result.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if isinstance(item, Mapping):
+                text = item.get("text")
+                if isinstance(text, str) and text.strip():
+                    parts.append(text.strip())
+    structured = result.get("structuredContent")
+    if isinstance(structured, Mapping):
+        err = structured.get("error")
+        if isinstance(err, str) and err.strip():
+            parts.append(err.strip())
+    return " | ".join(parts) or "MCP tool returned isError=true"
+
+
+def _parse_plaintext_messages(text: str) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("{"):
+            try:
+                parsed = json.loads(line)
+                if isinstance(parsed, dict):
+                    messages.append(parsed)
+                    continue
+            except ValueError:
+                pass
+        match_b = _PLAIN_BRACKET_MSG_RE.match(line)
+        if match_b:
+            messages.append(
+                {
+                    "ts": match_b.group(1),
+                    "user": match_b.group(2),
+                    "text": match_b.group(3),
+                }
+            )
+            continue
+        match_p = _PLAIN_PIPE_MSG_RE.match(line)
+        if match_p:
+            messages.append(
+                {
+                    "ts": match_p.group(1),
+                    "user": match_p.group(2).strip(),
+                    "text": match_p.group(3),
+                }
+            )
+    return messages
+
+
+def _extract_messages_from_payload(payload: Any, tool_name: str) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [m for m in payload if isinstance(m, dict)]
+    if isinstance(payload, Mapping):
+        if payload.get("ok") is False:
+            raise SlackBackendError(
+                f"MCP tool {tool_name} failed: {payload.get('error', 'unknown_error')}"
+            )
+        for key in ("messages", "replies", "items", "data"):
+            raw = payload.get(key)
+            if isinstance(raw, list):
+                return [m for m in raw if isinstance(m, dict)]
+        if "ts" in payload:
+            return [dict(payload)]
+    return []
+
+
+def _extract_messages_from_mcp_result(
+    result: Mapping[str, Any], tool_name: str
+) -> list[dict[str, Any]]:
+    if result.get("isError"):
+        raise SlackBackendError(f"MCP tool {tool_name} error: {_extract_error_text(result)}")
+
+    structured = result.get("structuredContent")
+    if structured is not None:
+        extracted = _extract_messages_from_payload(structured, tool_name)
+        if extracted or (
+            isinstance(structured, Mapping)
+            and any(k in structured for k in ("messages", "replies", "items", "data"))
+        ):
+            return extracted
+
+    content = result.get("content")
+    if isinstance(content, list):
+        collected: list[dict[str, Any]] = []
+        found_structured_json = False
+        for item in content:
+            if not isinstance(item, Mapping):
+                continue
+            text = item.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            cleaned = text.strip()
+            try:
+                parsed = json.loads(cleaned)
+            except ValueError:
+                collected.extend(_parse_plaintext_messages(cleaned))
+                continue
+            found_structured_json = True
+            collected.extend(_extract_messages_from_payload(parsed, tool_name))
+        if found_structured_json or collected:
+            return collected
+
+    return []
+
+
+def _extract_payload_dict_from_mcp_result(
+    result: Mapping[str, Any], tool_name: str
+) -> dict[str, Any]:
+    if result.get("isError"):
+        raise SlackBackendError(f"MCP tool {tool_name} error: {_extract_error_text(result)}")
+
+    structured = result.get("structuredContent")
+    if isinstance(structured, Mapping):
+        if structured.get("ok") is False:
+            raise SlackBackendError(
+                f"MCP tool {tool_name} failed: {structured.get('error', 'unknown_error')}"
+            )
+        return dict(structured)
+
+    content = result.get("content")
+    if isinstance(content, list):
+        for item in content:
+            if not isinstance(item, Mapping):
+                continue
+            text = item.get("text")
+            if not isinstance(text, str) or not text.strip():
+                continue
+            try:
+                parsed = json.loads(text.strip())
+            except ValueError:
+                continue
+            if isinstance(parsed, Mapping):
+                if parsed.get("ok") is False:
+                    raise SlackBackendError(
+                        f"MCP tool {tool_name} failed: {parsed.get('error', 'unknown_error')}"
+                    )
+                return dict(parsed)
+    return {}
+
+
+class SlackMcpBackend:
+    """Pure-stdlib MCP Streamable HTTP JSON-RPC 2.0 client for Slack MCP servers."""
+
+    def __init__(
+        self,
+        mcp_url: str,
+        *,
+        allowed_channel_id: str | None = None,
+        token: str | None = None,
+        headers: Mapping[str, str] | None = None,
+        tools: SlackMcpToolsConfig | None = None,
+        timeout: float = 15.0,
+        workspace_domain: str | None = None,
+    ) -> None:
+        self.mcp_url = mcp_url.strip()
+        self.allowed_channel_id = (allowed_channel_id or "").strip()
+        self._token = token.strip() if token else None
+        self.headers: dict[str, str] = dict(headers or {})
+        self.tools = tools or SlackMcpToolsConfig()
+        self.timeout = timeout
+        self.workspace_domain = workspace_domain
+
+        self._lock = threading.Lock()
+        self._initialized = False
+        self._session_id: str | None = None
+        self._protocol_version: str | None = None
+        self._request_seq = 0
+
+    def __repr__(self) -> str:
+        return f"SlackMcpBackend({self.mcp_url!r}, allowed_channel_id={self.allowed_channel_id!r})"
+
+    @property
+    def session_id(self) -> str | None:
+        """Return the active MCP session ID negotiated with the server, if any."""
+        return self._session_id
+
+    def _next_id(self) -> int:
+        with self._lock:
+            self._request_seq += 1
+            return self._request_seq
+
+    def _post_jsonrpc(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        expect_response: bool = True,
+    ) -> dict[str, Any] | None:
+        if not self.mcp_url:
+            raise SlackBackendError("SlackMcpBackend requires a non-empty mcp_url")
+
+        req_headers: dict[str, str] = dict(self.headers)
+        req_headers.update(
+            {
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "User-Agent": DEFAULT_USER_AGENT,
+            }
+        )
+        if self._token:
+            req_headers["Authorization"] = f"Bearer {self._token}"
+        if self._session_id:
+            req_headers["Mcp-Session-Id"] = self._session_id
+        if self._protocol_version:
+            req_headers["MCP-Protocol-Version"] = self._protocol_version
+
+        raw_body = json.dumps(dict(payload), ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            self.mcp_url, data=raw_body, headers=req_headers, method="POST"
+        )
+
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                status = getattr(resp, "status", 200)
+                resp_headers = resp.headers
+                new_sid = resp_headers.get("Mcp-Session-Id")
+                if isinstance(new_sid, str) and new_sid.strip():
+                    self._session_id = new_sid.strip()
+                content_type = str(resp_headers.get("Content-Type") or "")
+                raw = resp.read(_MAX_RESPONSE_BYTES)
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            with contextlib.suppress(OSError):
+                detail = exc.read(1024).decode("utf-8", errors="replace").strip()
+            suffix = f": {detail}" if detail else ""
+            raise SlackBackendError(
+                f"MCP request to {self.mcp_url} failed with HTTP {exc.code}{suffix}"
+            ) from None
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            raise SlackBackendError(f"MCP request to {self.mcp_url} failed: {exc}") from None
+
+        if not 200 <= status < 300:
+            raise SlackBackendError(f"MCP request failed with HTTP {status}")
+
+        if not raw.strip() and (not expect_response or status in (202, 204)):
+            return None
+
+        raw_id = payload.get("id")
+        req_id = raw_id if isinstance(raw_id, int) else None
+        media_type = content_type.split(";", 1)[0].strip().lower()
+        text = raw.decode("utf-8", errors="replace")
+
+        parsed_rpc: dict[str, Any] | None
+        if media_type == "text/event-stream":
+            parsed_rpc = _parse_sse_jsonrpc(text, req_id)
+        else:
+            try:
+                loaded = json.loads(text)
+            except ValueError as exc:
+                raise SlackBackendError(f"MCP server returned invalid JSON: {exc}") from None
+            if isinstance(loaded, dict):
+                parsed_rpc = loaded
+            elif isinstance(loaded, list):
+                dicts = [item for item in loaded if isinstance(item, dict)]
+                default_rpc = dicts[0] if dicts else None
+                parsed_rpc = next(
+                    (d for d in dicts if req_id is not None and d.get("id") == req_id),
+                    default_rpc,
+                )
+            else:
+                parsed_rpc = None
+
+        if parsed_rpc is None:
+            if not expect_response:
+                return None
+            raise SlackBackendError("MCP server returned empty or non-object JSON-RPC response")
+
+        err = parsed_rpc.get("error")
+        if isinstance(err, Mapping):
+            code = err.get("code", "")
+            msg = err.get("message", "unknown MCP JSON-RPC error")
+            raise SlackBackendError(f"MCP JSON-RPC error ({code}): {msg}")
+        if err is not None:
+            raise SlackBackendError(f"MCP JSON-RPC error: {err}")
+
+        return parsed_rpc
+
+    def _ensure_initialized(self) -> None:
+        if self._initialized:
+            return
+        with self._lock:
+            if self._initialized:
+                return
+            init_id = self._request_seq + 1
+            self._request_seq = init_id
+            init_resp = self._post_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": init_id,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-03-26",
+                        "capabilities": {},
+                        "clientInfo": {"name": "amy-inlets", "version": __version__},
+                    },
+                },
+                expect_response=True,
+            )
+            if init_resp is not None:
+                result = init_resp.get("result")
+                if isinstance(result, Mapping):
+                    proto = result.get("protocolVersion")
+                    if isinstance(proto, str) and proto.strip():
+                        self._protocol_version = proto.strip()
+
+            self._post_jsonrpc(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/initialized",
+                    "params": {},
+                },
+                expect_response=False,
+            )
+            self._initialized = True
+
+    def call_tool(self, tool_name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+        """Invoke an MCP `tools/call` method after ensuring session initialization."""
+        self._ensure_initialized()
+        req_id = self._next_id()
+        resp = self._post_jsonrpc(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": dict(arguments)},
+            },
+            expect_response=True,
+        )
+        if resp is None:
+            return {}
+        result = resp.get("result")
+        return dict(result) if isinstance(result, Mapping) else {}
+
+    def get_channel_history(
+        self,
+        channel_id: str,
+        *,
+        oldest: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        args: dict[str, Any] = {
+            self.tools.channel_arg: channel_id,
+            self.tools.limit_arg: limit,
+        }
+        if oldest is not None:
+            args[self.tools.oldest_arg] = oldest
+        result = self.call_tool(self.tools.history_tool, args)
+        return _extract_messages_from_mcp_result(result, self.tools.history_tool)
+
+    def get_permalink(self, channel_id: str, message_ts: str) -> str:
+        tool_name = self.tools.permalink_tool.strip()
+        if not tool_name:
+            return fallback_slack_permalink(
+                channel_id, message_ts, workspace_domain=self.workspace_domain
+            )
+        try:
+            result = self.call_tool(
+                tool_name,
+                {
+                    self.tools.channel_arg: channel_id,
+                    self.tools.permalink_ts_arg: message_ts,
+                },
+            )
+            payload = _extract_payload_dict_from_mcp_result(result, tool_name)
+        except SlackBackendError as exc:
+            logger.debug("MCP permalink tool %s failed (%s); using fallback", tool_name, exc)
+            return fallback_slack_permalink(
+                channel_id, message_ts, workspace_domain=self.workspace_domain
+            )
+
+        for key in ("permalink", "url", "link"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+
+        content = result.get("content")
+        if isinstance(content, list):
+            for item in content:
+                if isinstance(item, Mapping):
+                    text = item.get("text")
+                    if isinstance(text, str):
+                        match = _URL_RE.search(text)
+                        if match:
+                            return match.group(0)
+
+        return fallback_slack_permalink(
+            channel_id, message_ts, workspace_domain=self.workspace_domain
+        )
+
+    def get_thread_replies(self, channel_id: str, thread_ts: str) -> list[dict[str, Any]]:
+        result = self.call_tool(
+            self.tools.replies_tool,
+            {
+                self.tools.channel_arg: channel_id,
+                self.tools.replies_ts_arg: thread_ts,
+            },
+        )
+        return _extract_messages_from_mcp_result(result, self.tools.replies_tool)
+
+    def add_reaction(self, channel_id: str, message_ts: str, emoji: str) -> None:
+        _assert_write_allowed(self.allowed_channel_id, channel_id)
+        name = _normalize_emoji(emoji)
+        args = {
+            self.tools.channel_arg: channel_id,
+            self.tools.reaction_ts_arg: message_ts,
+            self.tools.emoji_arg: name,
+        }
+        try:
+            result = self.call_tool(self.tools.add_reaction_tool, args)
+            _extract_payload_dict_from_mcp_result(result, self.tools.add_reaction_tool)
+        except SlackBackendError as exc:
+            if "already_reacted" in str(exc).lower():
+                logger.debug(
+                    "MCP reaction :%s: already present on %s/%s",
+                    name,
+                    channel_id,
+                    message_ts,
+                )
+                return
+            raise
+
+    def remove_reaction(self, channel_id: str, message_ts: str, emoji: str) -> None:
+        _assert_write_allowed(self.allowed_channel_id, channel_id)
+        name = _normalize_emoji(emoji)
+        args = {
+            self.tools.channel_arg: channel_id,
+            self.tools.reaction_ts_arg: message_ts,
+            self.tools.emoji_arg: name,
+        }
+        try:
+            result = self.call_tool(self.tools.remove_reaction_tool, args)
+            _extract_payload_dict_from_mcp_result(result, self.tools.remove_reaction_tool)
+        except SlackBackendError as exc:
+            if "no_reaction" in str(exc).lower():
+                logger.debug(
+                    "MCP reaction :%s: already absent on %s/%s",
+                    name,
+                    channel_id,
+                    message_ts,
+                )
+                return
+            raise
+
+    def post_thread_reply(self, channel_id: str, thread_ts: str, text: str) -> str | None:
+        _assert_write_allowed(self.allowed_channel_id, channel_id)
+        result = self.call_tool(
+            self.tools.reply_tool,
+            {
+                self.tools.channel_arg: channel_id,
+                self.tools.reply_thread_ts_arg: thread_ts,
+                self.tools.reply_text_arg: text,
+            },
+        )
+        payload = _extract_payload_dict_from_mcp_result(result, self.tools.reply_tool)
+        for key in ("ts", "message_ts"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        msg = payload.get("message")
+        if isinstance(msg, Mapping):
+            nested = msg.get("ts")
+            if isinstance(nested, str) and nested.strip():
+                return nested.strip()
+        return None
+
+
+__all__ = [
+    "SlackBackendError",
+    "SlackChannelBackend",
+    "SlackMcpBackend",
+    "SlackMcpToolsConfig",
+    "SlackWebApiBackend",
+    "fallback_slack_permalink",
+]

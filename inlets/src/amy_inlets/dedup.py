@@ -14,6 +14,8 @@ from amy_inlets.models import InletItem, InletRunStats, sanitize_body, sanitize_
 
 logger = logging.getLogger(__name__)
 
+VALID_TRACKED_CARD_STATUSES: frozenset[str] = frozenset({"open", "completed", "discarded"})
+
 
 def _utc_now_iso() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -27,6 +29,20 @@ class SeenRecord:
     inlet: str
     title: str
     created_at: str
+
+
+@dataclass(frozen=True)
+class TrackedCard:
+    """Persisted link between an #amy Slack drop message and its Kaban card."""
+
+    dedup_key: str
+    channel_id: str
+    message_ts: str
+    board: str
+    card_id: str
+    status: str
+    created_at: str
+    updated_at: str
 
 
 class DedupStore:
@@ -85,6 +101,20 @@ class DedupStore:
                 self._conn.execute(
                     "ALTER TABLE inlet_runs ADD COLUMN errors INTEGER NOT NULL DEFAULT 0"
                 )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tracked_cards (
+                    dedup_key TEXT PRIMARY KEY,
+                    channel_id TEXT NOT NULL,
+                    message_ts TEXT NOT NULL,
+                    board TEXT NOT NULL,
+                    card_id TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
 
     def close(self) -> None:
         if self._conn is not None:
@@ -239,6 +269,148 @@ class DedupStore:
             "by_board": by_board,
             "inlet_runs": runs,
         }
+
+    def track_card(
+        self,
+        dedup_key: str,
+        channel_id: str,
+        message_ts: str,
+        board: str,
+        card_id: str,
+        status: str = "open",
+        *,
+        created_at: str | None = None,
+        updated_at: str | None = None,
+    ) -> None:
+        """Persist or update a Slack message <-> Kaban card tracking record."""
+        if self.read_only or self._conn is None:
+            raise RuntimeError("cannot write to read-only DedupStore")
+        if status not in VALID_TRACKED_CARD_STATUSES:
+            raise ValueError(
+                f"invalid tracked card status {status!r}; "
+                f"expected one of {sorted(VALID_TRACKED_CARD_STATUSES)}"
+            )
+        now_ts = _utc_now_iso()
+        c_ts = created_at or now_ts
+        u_ts = updated_at or now_ts
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO tracked_cards (
+                    dedup_key, channel_id, message_ts, board, card_id,
+                    status, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(dedup_key) DO UPDATE SET
+                    channel_id = excluded.channel_id,
+                    message_ts = excluded.message_ts,
+                    board = excluded.board,
+                    card_id = excluded.card_id,
+                    status = excluded.status,
+                    updated_at = excluded.updated_at
+                """,
+                (dedup_key, channel_id, message_ts, board, card_id, status, c_ts, u_ts),
+            )
+
+    def get_tracked_card(self, dedup_key: str) -> TrackedCard | None:
+        """Fetch a single tracked card record by dedup_key."""
+        if self._conn is None:
+            return None
+        try:
+            row = self._conn.execute(
+                """
+                SELECT dedup_key, channel_id, message_ts, board, card_id,
+                       status, created_at, updated_at
+                FROM tracked_cards WHERE dedup_key = ?
+                """,
+                (dedup_key,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        if row is None:
+            return None
+        return TrackedCard(
+            dedup_key=row["dedup_key"],
+            channel_id=row["channel_id"],
+            message_ts=row["message_ts"],
+            board=row["board"],
+            card_id=row["card_id"],
+            status=row["status"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def list_tracked_cards(self, status: str | None = "open") -> list[TrackedCard]:
+        """List tracked cards filtered by status (or all when status=None)."""
+        if self._conn is None:
+            return []
+        if status is not None and status not in VALID_TRACKED_CARD_STATUSES:
+            raise ValueError(
+                f"invalid tracked card status {status!r}; "
+                f"expected one of {sorted(VALID_TRACKED_CARD_STATUSES)}"
+            )
+        try:
+            if status is None:
+                rows = self._conn.execute(
+                    """
+                    SELECT dedup_key, channel_id, message_ts, board, card_id,
+                           status, created_at, updated_at
+                    FROM tracked_cards
+                    ORDER BY created_at ASC, dedup_key ASC
+                    """
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT dedup_key, channel_id, message_ts, board, card_id,
+                           status, created_at, updated_at
+                    FROM tracked_cards
+                    WHERE status = ?
+                    ORDER BY created_at ASC, dedup_key ASC
+                    """,
+                    (status,),
+                ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [
+            TrackedCard(
+                dedup_key=row["dedup_key"],
+                channel_id=row["channel_id"],
+                message_ts=row["message_ts"],
+                board=row["board"],
+                card_id=row["card_id"],
+                status=row["status"],
+                created_at=row["created_at"],
+                updated_at=row["updated_at"],
+            )
+            for row in rows
+        ]
+
+    def update_tracked_card_status(
+        self,
+        dedup_key: str,
+        status: str,
+        *,
+        updated_at: str | None = None,
+    ) -> None:
+        """Update lifecycle status for an existing tracked card."""
+        if self.read_only or self._conn is None:
+            raise RuntimeError("cannot write to read-only DedupStore")
+        if status not in VALID_TRACKED_CARD_STATUSES:
+            raise ValueError(
+                f"invalid tracked card status {status!r}; "
+                f"expected one of {sorted(VALID_TRACKED_CARD_STATUSES)}"
+            )
+        ts = updated_at or _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                UPDATE tracked_cards
+                SET status = ?, updated_at = ?
+                WHERE dedup_key = ?
+                """,
+                (status, ts, dedup_key),
+            )
 
 
 class CardPublisher:

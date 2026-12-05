@@ -12,6 +12,7 @@ from datetime import datetime
 
 from amy_inlets.config import InletsConfig, resolve_secret
 from amy_inlets.dedup import CardPublisher, DedupStore
+from amy_inlets.inlets.amy_channel import AmyChannelInlet, build_amy_channel_inlet
 from amy_inlets.inlets.base import Inlet
 from amy_inlets.inlets.calendar_inlet import CalendarInlet
 from amy_inlets.inlets.email_inlet import EmailInlet
@@ -23,7 +24,14 @@ from amy_inlets.models import InletRunStats
 
 logger = logging.getLogger(__name__)
 
-INLET_NAMES: tuple[str, ...] = ("scheduler", "slack", "github", "calendar", "email")
+INLET_NAMES: tuple[str, ...] = (
+    "scheduler",
+    "slack",
+    "amy_channel",
+    "github",
+    "calendar",
+    "email",
+)
 
 
 @dataclass
@@ -88,6 +96,15 @@ def _build_slots(
                 name="slack",
                 interval_seconds=config.slack.poll_interval_seconds,
                 factory=_make_slack,
+            )
+        )
+
+    if "amy_channel" in selected and config.slack_amy_channel.enabled:
+        slots.append(
+            _InletSlot(
+                name="amy_channel",
+                interval_seconds=config.slack_amy_channel.poll_interval_seconds,
+                factory=lambda: build_amy_channel_inlet(config),
             )
         )
 
@@ -190,7 +207,9 @@ class InletDaemon:
             return [
                 _InletSlot(
                     name=inlet.name,
-                    interval_seconds=self.config.poll_interval_seconds,
+                    interval_seconds=int(
+                        getattr(inlet, "poll_interval_seconds", self.config.poll_interval_seconds)
+                    ),
                     factory=_make_static(inlet),
                     instance=inlet,
                 )
@@ -202,8 +221,15 @@ class InletDaemon:
     def _run_slot(self, slot: _InletSlot, *, now: datetime | None = None) -> InletRunStats:
         try:
             inlet = slot.get()
-            items = inlet.poll(now=now)
-            stats = self.publisher.publish_batch(slot.name, items)
+            if isinstance(inlet, AmyChannelInlet):
+                stats = inlet.run_once(
+                    publisher=self.publisher,
+                    dry_run=self.dry_run,
+                    now=now,
+                )
+            else:
+                items = inlet.poll(now=now)
+                stats = self.publisher.publish_batch(slot.name, items)
             log_fn = logger.warning if stats.errors else logger.info
             log_fn(
                 "Inlet %s finished: seen=%d created=%d skipped_local=%d "

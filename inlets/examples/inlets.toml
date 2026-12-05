@@ -168,6 +168,78 @@ doc_fetch_cmd = [] # Optional local Markdown scraper command, e.g. ["doc-to-md"]
 # osascript_fallback = false # Optional macOS `osascript` notification fallback when amy://notify fails
 
 # ---------------------------------------------------------------------------
+# Private #amy Drop-Channel Inlet (`amy-inlets amy-channel` / `--inlet amy_channel`)
+# Strictly locked to ONE private channel (`channel_id`); all write operations
+# (reactions + thread replies) reject any other channel with PermissionError.
+# Supports both direct Slack Web API (`backend = "web_api"`) and Streamable
+# HTTP MCP (`backend = "mcp"`) with configurable tool/argument mapping.
+# ---------------------------------------------------------------------------
+
+[slack_amy_channel]
+enabled = false
+poll_interval_seconds = 30
+# Backend: "web_api" (requires token_env/token_cmd) or "mcp" (requires mcp_url)
+backend = "mcp"
+channel_id = "" # Private #amy channel ID, e.g. "C01234AMY"
+allowed_user_ids = [] # Optional allowlist of Slack user IDs, e.g. ["U01234OWNER"]
+lookback_hours = 0 # 0 = latest `history_limit` messages without oldest cutoff
+history_limit = 50
+# Optional workspace domain for fallback permalinks when chat.getPermalink is unavailable:
+# workspace_domain = "example"
+
+# --- Web API backend settings (used when backend = "web_api") ---
+api_base_url = "https://slack.com/api"
+# token_env = "SLACK_BOT_TOKEN" # Also optional bearer token for MCP proxies
+# token_cmd = ["security", "find-generic-password", "-s", "amy-slack-channel-token", "-w"]
+
+# --- MCP Streamable HTTP backend settings (used when backend = "mcp") ---
+mcp_url = "http://127.0.0.1:4190/slack/mcp"
+# mcp_headers = { "X-Workspace" = "default" }
+timeout_seconds = 15.0
+
+# --- Kaban routing & card creation ---
+target_board = "personal"
+card_type = "note"
+default_lane = "backlog"
+urgent_lane = "up-next"
+urgent_keywords = ["urgent", "needs attention now", "immediate attention", "asap", "p0"]
+# Source link mode: "original" (forwarded link), "amy_channel", or "both"
+source_link_mode = "original"
+fetch_original_thread = false
+# Optional web UI base URL for clickable card links in Slack replies (defaults to [kaban].url)
+# kaban_web_url = "http://127.0.0.1:4180"
+
+# --- Configurable Slack emoji & thread feedback ---
+processed_emoji = "inbox_tray"
+completed_emoji = "white_check_mark"
+discarded_emoji = "wastebasket"
+react_on_create = true
+reply_in_thread = true
+sync_status_reactions = true
+replace_processed_emoji = false
+reply_on_status_change = false
+completed_lanes = ["done", "archive"]
+discarded_lanes = ["discarded", "wont-do"]
+
+[slack_amy_channel.mcp]
+# Tool-name & argument-key mapping (supports custom/proxy/community Slack MCP servers):
+history_tool = "conversations_history"
+permalink_tool = "chat_get_permalink" # Set "" to skip RPC and build fallback permalink directly
+replies_tool = "conversations_replies"
+add_reaction_tool = "reactions_add"
+remove_reaction_tool = "reactions_remove"
+reply_tool = "chat_post_message"
+channel_arg = "channel"
+oldest_arg = "oldest"
+limit_arg = "limit"
+permalink_ts_arg = "message_ts"
+replies_ts_arg = "ts"
+reaction_ts_arg = "timestamp"
+emoji_arg = "name"
+reply_thread_ts_arg = "thread_ts"
+reply_text_arg = "text"
+
+# ---------------------------------------------------------------------------
 # GitHub PR & Schema Radar
 # Emits cards only for review requests or PRs touching schema/interface files.
 # ---------------------------------------------------------------------------

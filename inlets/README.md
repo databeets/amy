@@ -6,10 +6,11 @@
 
 1. **Zero external runtime dependencies**: Pure Python 3.12+ standard library (`urllib.request`, `http.client`, `sqlite3`, `tomllib`, `imaplib`, `email`, `zoneinfo`). Runs on macOS, Linux, or restricted hosts with zero `pip` friction. Optional `.yaml` config loading is supported when `PyYAML` is installed, with `.toml` as the primary zero-dep format.
 2. **Code-only, zero-AI ingestion**: No LLM calls in inlets. Deterministic normalization, glob matching, and routing keep ingestion fast, cheap, and predictable.
-3. **Strictly read-only & credential-isolated**:
-   - Inlets hold their own read-only credentials (`token_env` / `token_cmd`); `kaban-dispatcher` never holds inlet tokens.
+3. **Read-only by default & strictly channel-locked feedback**:
+   - Existing inlets hold their own read-only credentials (`token_env` / `token_cmd`); `kaban-dispatcher` never holds inlet tokens.
    - Plaintext tokens/passwords in config files are rejected at load time.
-   - Slack client enforces an explicit read-only method allowlist (`chat.postMessage` is structurally forbidden).
+   - `SlackApiClient` enforces an explicit read-only method allowlist (`chat.postMessage` is structurally forbidden) for `slack` and `slack_realtime`.
+   - Opt-in `slack_amy_channel` (`#amy` drop-channel inlet) enforces a hard single-channel write lock (`channel_id == allowed_channel_id`, raising `PermissionError` otherwise) and gates every reaction/reply flag explicitly (`react_on_create`, `reply_in_thread`, `sync_status_reactions`).
    - IMAP opens mailboxes with `readonly=True` and fetches `(BODY.PEEK[])` so messages are never marked read.
    - Calendar reads `.ics` feeds or local ICS files with zero write access.
 4. **Two-layer idempotent deduplication**:
@@ -24,6 +25,7 @@
 | --- | --- | --- | --- |
 | `scheduler` | Declarative TOML rules (`daily`, `weekly`, `monthly`, `interval_minutes`) | `amy` (`inbox`), `incidents` (`active`) (configurable) | `recur:<rule_id>:<YYYY-MM-DD\|YYYY-Www\|YYYY-MM>` |
 | `slack` | Read-only Web API (`stars.list`, DMs, mentions, opt-in channels) + Socket Mode normalizer | `amy` (`inbox`), `reviews` (`inbox`), `incidents` (`active`) | `slack:<channel_id>:<ts>` |
+| `amy_channel` | Channel-locked private `#amy` drop-channel (`web_api` or `mcp` Streamable HTTP) + emoji/thread feedback & completion/discard sync | `personal` (`backlog` / `up-next`, `type = "note"`) | `slack-amy:<channel_id>:<ts>` |
 | `slack_realtime` | Real-time self-reaction & VIP DM/mention action stream (`slack-watch`) + thread/doc snapshot (`slack-snapshot`) | `amy://capture`, `personal` (`inbox`, `type = "duty:parked"`), `amy://notify` | `slack-action:<action>:<channel_id>:<ts>` / `slack-park:<channel_id>:<ts>` |
 | `github` | REST API (or `gh api`) for review requests + schema/interface file radar | `reviews` (`inbox`, `type = "duty:pr-review"`) | `gh-pr:<owner>/<repo>#<number>` *(or `:<head_sha>` with `dedup_per_sha = true`)* |
 | `calendar` | Read-only ICS URLs or local `.ics` files (RFC 5545 parser) | `amy` (`inbox`, with `due_date`) | `cal:<uid>:<YYYY-MM-DD>` |
@@ -60,8 +62,12 @@ Or install as an editable CLI tool (`uv tool install --editable ./inlets` or `pi
 - `amy-inlets run --config <path> [--once] [--dry-run] [--inlet <name>]`:
   - `--once`: Execute one sweep over enabled (or `--inlet`-filtered) inlets and exit (`0` on success, `1` if any inlet failed).
   - `--dry-run`: Poll read-only and log exact cards that would be created without mutating Kaban or writing `dedup.db`.
-  - `--inlet <name>`: Restrict execution to one or more inlets (`scheduler`, `slack`, `github`, `calendar`, `email`).
+  - `--inlet <name>`: Restrict execution to one or more inlets (`scheduler`, `slack`, `amy_channel`, `github`, `calendar`, `email`).
 - `amy-inlets status --config <path> [--json]`: Inspect `dedup.db` card counts by board/inlet and the latest run status per inlet.
+- `amy-inlets amy-channel --config <path> [--once] [--dry-run]`: Run the private `#amy` drop-channel inlet (Web API or Streamable HTTP MCP backend with `[slack_amy_channel.mcp]` tool mapping):
+  - Parses forwarded Slack messages, pasted permalinks, and plain notes; detects explicit urgency keywords in the owner's comment (`up-next` + `urgency=3` vs `backlog` + `urgency=1`).
+  - Optionally adds `processed_emoji` and replies in-thread with card ID and clickable Kaban URL, strictly locked to `channel_id`.
+  - Syncs Kaban completion (`done` / `archive` -> `completed_emoji`) and discard/delete (`discarded` / `wont-do` / 404 -> `discarded_emoji`) back to `#amy`.
 - `amy-inlets slack-watch --config <path> [--once] [--dry-run] [--replay <jsonl>]`: Poll read-only Slack user reactions (`reactions.list`) and VIP DMs (`conversations.list` / `conversations.history`) or replay a recorded `slack-actions.jsonl` stream deterministically:
   - Self reaction matching `capture_emoji` (default `zap`) -> opens `amy://capture?link=...&channel=...&ts=...&preview=...`.
   - Self reaction matching `park_emoji` (default `pushpin`) -> fetches full thread + optional linked docs and creates a silent `duty:parked` card on `target_board`/`park_lane` (default `personal`/`inbox`).

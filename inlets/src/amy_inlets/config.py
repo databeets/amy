@@ -143,6 +143,78 @@ class SlackConfig:
     routes: tuple[SlackRouteRule, ...] = DEFAULT_SLACK_ROUTES
 
 
+DEFAULT_AMY_URGENT_KEYWORDS: tuple[str, ...] = (
+    "urgent",
+    "needs attention now",
+    "immediate attention",
+    "asap",
+    "p0",
+)
+
+VALID_AMY_CHANNEL_BACKENDS = frozenset({"web_api", "mcp"})
+VALID_AMY_SOURCE_LINK_MODES = frozenset({"original", "amy_channel", "both"})
+
+
+@dataclass(frozen=True)
+class SlackMcpToolsConfig:
+    """Configurable MCP tool-name and argument-key mapping for Slack MCP servers."""
+
+    history_tool: str = "conversations_history"
+    permalink_tool: str = "chat_get_permalink"
+    replies_tool: str = "conversations_replies"
+    add_reaction_tool: str = "reactions_add"
+    remove_reaction_tool: str = "reactions_remove"
+    reply_tool: str = "chat_post_message"
+    channel_arg: str = "channel"
+    oldest_arg: str = "oldest"
+    limit_arg: str = "limit"
+    permalink_ts_arg: str = "message_ts"
+    replies_ts_arg: str = "ts"
+    reaction_ts_arg: str = "timestamp"
+    emoji_arg: str = "name"
+    reply_thread_ts_arg: str = "thread_ts"
+    reply_text_arg: str = "text"
+
+
+@dataclass(frozen=True)
+class SlackAmyChannelConfig:
+    """Configuration for the channel-locked private #amy Slack drop-channel inlet."""
+
+    enabled: bool = False
+    poll_interval_seconds: int = 30
+    backend: str = "web_api"
+    channel_id: str = ""
+    allowed_user_ids: tuple[str, ...] = ()
+    lookback_hours: int = 0
+    history_limit: int = 50
+    api_base_url: str = "https://slack.com/api"
+    token_env: str | None = None
+    token_cmd: tuple[str, ...] = ()
+    workspace_domain: str | None = None
+    mcp_url: str = ""
+    mcp_headers: Mapping[str, str] = field(default_factory=dict)
+    mcp: SlackMcpToolsConfig = field(default_factory=SlackMcpToolsConfig)
+    timeout_seconds: float = 15.0
+    target_board: str = "personal"
+    card_type: str = "note"
+    default_lane: str = "backlog"
+    urgent_lane: str = "up-next"
+    urgent_keywords: tuple[str, ...] = DEFAULT_AMY_URGENT_KEYWORDS
+    source_link_mode: str = "original"
+    fetch_original_thread: bool = False
+    kaban_web_url: str | None = None
+    processed_emoji: str = "inbox_tray"
+    completed_emoji: str = "white_check_mark"
+    discarded_emoji: str = "wastebasket"
+    react_on_create: bool = True
+    reply_in_thread: bool = True
+    sync_status_reactions: bool = True
+    replace_processed_emoji: bool = False
+    reply_on_status_change: bool = False
+    completed_lanes: tuple[str, ...] = ("done", "archive")
+    discarded_lanes: tuple[str, ...] = ("discarded", "wont-do")
+
+
 @dataclass(frozen=True)
 class SlackRealtimeConfig:
     enabled: bool = False
@@ -237,6 +309,7 @@ class InletsConfig:
     recurrence: tuple[RecurrenceRule, ...] = ()
     slack: SlackConfig = field(default_factory=SlackConfig)
     slack_realtime: SlackRealtimeConfig = field(default_factory=SlackRealtimeConfig)
+    slack_amy_channel: SlackAmyChannelConfig = field(default_factory=SlackAmyChannelConfig)
     github: GitHubConfig = field(default_factory=GitHubConfig)
     calendar: CalendarConfig = field(default_factory=CalendarConfig)
     email: EmailConfig = field(default_factory=EmailConfig)
@@ -461,6 +534,88 @@ def validate_config(config: InletsConfig) -> list[str]:
         errors.append("slack_realtime.doc_fetch_cmd: command entries must be non-empty strings")
     if sr.enabled and not (sr.token_env or sr.token_cmd):
         errors.append("slack_realtime: enabled=true requires token_env or token_cmd")
+
+    # Slack #amy Drop-Channel
+    ac = config.slack_amy_channel
+    if ac.backend not in VALID_AMY_CHANNEL_BACKENDS:
+        errors.append(
+            f"slack_amy_channel.backend: must be one of {sorted(VALID_AMY_CHANNEL_BACKENDS)}, "
+            f"got {ac.backend!r}"
+        )
+    if ac.poll_interval_seconds < 1:
+        errors.append("slack_amy_channel.poll_interval_seconds: must be >= 1")
+    if ac.lookback_hours < 0:
+        errors.append("slack_amy_channel.lookback_hours: must be >= 0")
+    if ac.history_limit < 1:
+        errors.append("slack_amy_channel.history_limit: must be >= 1")
+    if ac.timeout_seconds <= 0:
+        errors.append("slack_amy_channel.timeout_seconds: must be > 0")
+    if not _check_http_url(ac.api_base_url):
+        errors.append(f"slack_amy_channel.api_base_url: invalid URL {ac.api_base_url!r}")
+    if ac.mcp_url and not _check_http_url(ac.mcp_url):
+        errors.append(f"slack_amy_channel.mcp_url: invalid URL {ac.mcp_url!r}")
+    if ac.kaban_web_url is not None and not _check_http_url(ac.kaban_web_url):
+        errors.append(f"slack_amy_channel.kaban_web_url: invalid URL {ac.kaban_web_url!r}")
+    _validate_secret_source(errors, "slack_amy_channel", ac.token_env, ac.token_cmd)
+    for h_key, h_val in ac.mcp_headers.items():
+        if not isinstance(h_key, str) or not h_key.strip():
+            errors.append("slack_amy_channel.mcp_headers: header names must be non-empty strings")
+        if not isinstance(h_val, str):
+            errors.append(
+                f"slack_amy_channel.mcp_headers[{h_key!r}]: header values must be strings"
+            )
+    if not ac.target_board.strip():
+        errors.append("slack_amy_channel.target_board: must not be empty")
+    if not ac.card_type.strip():
+        errors.append("slack_amy_channel.card_type: must not be empty")
+    if not ac.default_lane.strip():
+        errors.append("slack_amy_channel.default_lane: must not be empty")
+    if not ac.urgent_lane.strip():
+        errors.append("slack_amy_channel.urgent_lane: must not be empty")
+    if ac.source_link_mode not in VALID_AMY_SOURCE_LINK_MODES:
+        errors.append(
+            "slack_amy_channel.source_link_mode: must be one of "
+            f"{sorted(VALID_AMY_SOURCE_LINK_MODES)}, got {ac.source_link_mode!r}"
+        )
+    proc_e = ac.processed_emoji.strip(": ")
+    comp_e = ac.completed_emoji.strip(": ")
+    disc_e = ac.discarded_emoji.strip(": ")
+    if not proc_e:
+        errors.append("slack_amy_channel.processed_emoji: must not be empty")
+    if not comp_e:
+        errors.append("slack_amy_channel.completed_emoji: must not be empty")
+    if not disc_e:
+        errors.append("slack_amy_channel.discarded_emoji: must not be empty")
+    if proc_e and comp_e and disc_e and len({proc_e, comp_e, disc_e}) < 3:
+        errors.append(
+            "slack_amy_channel: processed_emoji, completed_emoji, and discarded_emoji "
+            "must be distinct"
+        )
+    for mcp_field in (
+        "history_tool",
+        "replies_tool",
+        "add_reaction_tool",
+        "remove_reaction_tool",
+        "reply_tool",
+        "channel_arg",
+        "oldest_arg",
+        "limit_arg",
+        "permalink_ts_arg",
+        "replies_ts_arg",
+        "reaction_ts_arg",
+        "emoji_arg",
+        "reply_thread_ts_arg",
+        "reply_text_arg",
+    ):
+        if not str(getattr(ac.mcp, mcp_field)).strip():
+            errors.append(f"slack_amy_channel.mcp.{mcp_field}: must not be empty")
+    if ac.enabled:
+        if not ac.channel_id.strip():
+            errors.append("slack_amy_channel.channel_id: required when enabled = true")
+        if ac.backend == "mcp" and not ac.mcp_url.strip():
+            errors.append("slack_amy_channel.mcp_url: required when backend = 'mcp'")
+        if ac.backend == "web_api" and not (ac.token_env or ac.token_cmd):
+            errors.append("slack_amy_channel: backend = 'web_api' requires token_env or token_cmd")
 
     # GitHub
     if not _check_http_url(config.github.api_base_url):
@@ -841,6 +996,273 @@ def _parse_slack_realtime(raw: Any, base_dir: Path | None) -> SlackRealtimeConfi
     )
 
 
+def _parse_slack_mcp_tools(raw: Any) -> SlackMcpToolsConfig:
+    sec = _as_mapping(raw, "slack_amy_channel.mcp")
+    _reject_plaintext_secrets("slack_amy_channel.mcp", sec)
+    allowed = frozenset(
+        {
+            "history_tool",
+            "permalink_tool",
+            "replies_tool",
+            "add_reaction_tool",
+            "remove_reaction_tool",
+            "reply_tool",
+            "channel_arg",
+            "oldest_arg",
+            "limit_arg",
+            "permalink_ts_arg",
+            "replies_ts_arg",
+            "reaction_ts_arg",
+            "emoji_arg",
+            "reply_thread_ts_arg",
+            "reply_text_arg",
+        }
+    )
+    _check_known_keys(sec, allowed, "slack_amy_channel.mcp")
+    defaults = SlackMcpToolsConfig()
+    return SlackMcpToolsConfig(
+        history_tool=_str_val(
+            sec.get("history_tool"), "slack_amy_channel.mcp.history_tool", defaults.history_tool
+        ).strip(),
+        permalink_tool=_str_val(
+            sec.get("permalink_tool"),
+            "slack_amy_channel.mcp.permalink_tool",
+            defaults.permalink_tool,
+        ).strip(),
+        replies_tool=_str_val(
+            sec.get("replies_tool"), "slack_amy_channel.mcp.replies_tool", defaults.replies_tool
+        ).strip(),
+        add_reaction_tool=_str_val(
+            sec.get("add_reaction_tool"),
+            "slack_amy_channel.mcp.add_reaction_tool",
+            defaults.add_reaction_tool,
+        ).strip(),
+        remove_reaction_tool=_str_val(
+            sec.get("remove_reaction_tool"),
+            "slack_amy_channel.mcp.remove_reaction_tool",
+            defaults.remove_reaction_tool,
+        ).strip(),
+        reply_tool=_str_val(
+            sec.get("reply_tool"), "slack_amy_channel.mcp.reply_tool", defaults.reply_tool
+        ).strip(),
+        channel_arg=_str_val(
+            sec.get("channel_arg"), "slack_amy_channel.mcp.channel_arg", defaults.channel_arg
+        ).strip(),
+        oldest_arg=_str_val(
+            sec.get("oldest_arg"), "slack_amy_channel.mcp.oldest_arg", defaults.oldest_arg
+        ).strip(),
+        limit_arg=_str_val(
+            sec.get("limit_arg"), "slack_amy_channel.mcp.limit_arg", defaults.limit_arg
+        ).strip(),
+        permalink_ts_arg=_str_val(
+            sec.get("permalink_ts_arg"),
+            "slack_amy_channel.mcp.permalink_ts_arg",
+            defaults.permalink_ts_arg,
+        ).strip(),
+        replies_ts_arg=_str_val(
+            sec.get("replies_ts_arg"),
+            "slack_amy_channel.mcp.replies_ts_arg",
+            defaults.replies_ts_arg,
+        ).strip(),
+        reaction_ts_arg=_str_val(
+            sec.get("reaction_ts_arg"),
+            "slack_amy_channel.mcp.reaction_ts_arg",
+            defaults.reaction_ts_arg,
+        ).strip(),
+        emoji_arg=_str_val(
+            sec.get("emoji_arg"), "slack_amy_channel.mcp.emoji_arg", defaults.emoji_arg
+        ).strip(),
+        reply_thread_ts_arg=_str_val(
+            sec.get("reply_thread_ts_arg"),
+            "slack_amy_channel.mcp.reply_thread_ts_arg",
+            defaults.reply_thread_ts_arg,
+        ).strip(),
+        reply_text_arg=_str_val(
+            sec.get("reply_text_arg"),
+            "slack_amy_channel.mcp.reply_text_arg",
+            defaults.reply_text_arg,
+        ).strip(),
+    )
+
+
+def _parse_slack_amy_channel(raw: Any) -> SlackAmyChannelConfig:
+    sec = _as_mapping(raw, "slack_amy_channel")
+    _reject_plaintext_secrets("slack_amy_channel", sec)
+    allowed = frozenset(
+        {
+            "enabled",
+            "poll_interval_seconds",
+            "backend",
+            "channel_id",
+            "allowed_user_ids",
+            "lookback_hours",
+            "history_limit",
+            "api_base_url",
+            "token_env",
+            "token_cmd",
+            "workspace_domain",
+            "mcp_url",
+            "mcp_headers",
+            "mcp",
+            "timeout_seconds",
+            "target_board",
+            "card_type",
+            "default_lane",
+            "urgent_lane",
+            "urgent_keywords",
+            "source_link_mode",
+            "fetch_original_thread",
+            "kaban_web_url",
+            "processed_emoji",
+            "completed_emoji",
+            "discarded_emoji",
+            "react_on_create",
+            "reply_in_thread",
+            "sync_status_reactions",
+            "replace_processed_emoji",
+            "reply_on_status_change",
+            "completed_lanes",
+            "discarded_lanes",
+        }
+    )
+    _check_known_keys(sec, allowed, "slack_amy_channel")
+
+    raw_headers = _as_mapping(sec.get("mcp_headers"), "slack_amy_channel.mcp_headers")
+    mcp_headers: dict[str, str] = {}
+    for key, val in raw_headers.items():
+        if not isinstance(key, str) or not isinstance(val, str):
+            raise ConfigError(
+                "slack_amy_channel.mcp_headers: header names and values must be strings"
+            )
+        mcp_headers[key] = val
+
+    defaults = SlackAmyChannelConfig()
+    kaban_web_raw = _str_or_none(sec.get("kaban_web_url"), "slack_amy_channel.kaban_web_url")
+    kaban_web_url = kaban_web_raw.strip().rstrip("/") if kaban_web_raw else None
+    if kaban_web_url == "":
+        kaban_web_url = None
+    ws_raw = _str_or_none(sec.get("workspace_domain"), "slack_amy_channel.workspace_domain")
+    workspace_domain = ws_raw.strip() if ws_raw else None
+    if workspace_domain == "":
+        workspace_domain = None
+
+    return SlackAmyChannelConfig(
+        enabled=_bool_val(sec.get("enabled"), "slack_amy_channel.enabled", defaults.enabled),
+        poll_interval_seconds=_int_val(
+            sec.get("poll_interval_seconds"),
+            "slack_amy_channel.poll_interval_seconds",
+            defaults.poll_interval_seconds,
+        ),
+        backend=_str_val(sec.get("backend"), "slack_amy_channel.backend", defaults.backend).strip(),
+        channel_id=_str_val(
+            sec.get("channel_id"), "slack_amy_channel.channel_id", defaults.channel_id
+        ).strip(),
+        allowed_user_ids=_str_tuple(
+            sec.get("allowed_user_ids"), "slack_amy_channel.allowed_user_ids"
+        ),
+        lookback_hours=_int_val(
+            sec.get("lookback_hours"), "slack_amy_channel.lookback_hours", defaults.lookback_hours
+        ),
+        history_limit=_int_val(
+            sec.get("history_limit"), "slack_amy_channel.history_limit", defaults.history_limit
+        ),
+        api_base_url=_str_val(
+            sec.get("api_base_url"), "slack_amy_channel.api_base_url", defaults.api_base_url
+        )
+        .strip()
+        .rstrip("/"),
+        token_env=_str_or_none(sec.get("token_env"), "slack_amy_channel.token_env"),
+        token_cmd=_str_tuple(sec.get("token_cmd"), "slack_amy_channel.token_cmd"),
+        workspace_domain=workspace_domain,
+        mcp_url=_str_val(sec.get("mcp_url"), "slack_amy_channel.mcp_url", defaults.mcp_url).strip(),
+        mcp_headers=mcp_headers,
+        mcp=_parse_slack_mcp_tools(sec.get("mcp")),
+        timeout_seconds=_float_val(
+            sec.get("timeout_seconds"),
+            "slack_amy_channel.timeout_seconds",
+            defaults.timeout_seconds,
+        ),
+        target_board=_str_val(
+            sec.get("target_board"), "slack_amy_channel.target_board", defaults.target_board
+        ).strip(),
+        card_type=_str_val(
+            sec.get("card_type"), "slack_amy_channel.card_type", defaults.card_type
+        ).strip(),
+        default_lane=_str_val(
+            sec.get("default_lane"), "slack_amy_channel.default_lane", defaults.default_lane
+        ).strip(),
+        urgent_lane=_str_val(
+            sec.get("urgent_lane"), "slack_amy_channel.urgent_lane", defaults.urgent_lane
+        ).strip(),
+        urgent_keywords=_str_tuple(
+            sec.get("urgent_keywords"),
+            "slack_amy_channel.urgent_keywords",
+            defaults.urgent_keywords,
+        ),
+        source_link_mode=_str_val(
+            sec.get("source_link_mode"),
+            "slack_amy_channel.source_link_mode",
+            defaults.source_link_mode,
+        ).strip(),
+        fetch_original_thread=_bool_val(
+            sec.get("fetch_original_thread"),
+            "slack_amy_channel.fetch_original_thread",
+            defaults.fetch_original_thread,
+        ),
+        kaban_web_url=kaban_web_url,
+        processed_emoji=_str_val(
+            sec.get("processed_emoji"),
+            "slack_amy_channel.processed_emoji",
+            defaults.processed_emoji,
+        ).strip(": "),
+        completed_emoji=_str_val(
+            sec.get("completed_emoji"),
+            "slack_amy_channel.completed_emoji",
+            defaults.completed_emoji,
+        ).strip(": "),
+        discarded_emoji=_str_val(
+            sec.get("discarded_emoji"),
+            "slack_amy_channel.discarded_emoji",
+            defaults.discarded_emoji,
+        ).strip(": "),
+        react_on_create=_bool_val(
+            sec.get("react_on_create"),
+            "slack_amy_channel.react_on_create",
+            defaults.react_on_create,
+        ),
+        reply_in_thread=_bool_val(
+            sec.get("reply_in_thread"),
+            "slack_amy_channel.reply_in_thread",
+            defaults.reply_in_thread,
+        ),
+        sync_status_reactions=_bool_val(
+            sec.get("sync_status_reactions"),
+            "slack_amy_channel.sync_status_reactions",
+            defaults.sync_status_reactions,
+        ),
+        replace_processed_emoji=_bool_val(
+            sec.get("replace_processed_emoji"),
+            "slack_amy_channel.replace_processed_emoji",
+            defaults.replace_processed_emoji,
+        ),
+        reply_on_status_change=_bool_val(
+            sec.get("reply_on_status_change"),
+            "slack_amy_channel.reply_on_status_change",
+            defaults.reply_on_status_change,
+        ),
+        completed_lanes=_str_tuple(
+            sec.get("completed_lanes"),
+            "slack_amy_channel.completed_lanes",
+            defaults.completed_lanes,
+        ),
+        discarded_lanes=_str_tuple(
+            sec.get("discarded_lanes"),
+            "slack_amy_channel.discarded_lanes",
+            defaults.discarded_lanes,
+        ),
+    )
+
+
 def _parse_github(raw: Any) -> GitHubConfig:
     sec = _as_mapping(raw, "github")
     _reject_plaintext_secrets("github", sec)
@@ -1007,6 +1429,7 @@ def parse_config_dict(
             "recurrence",
             "slack",
             "slack_realtime",
+            "slack_amy_channel",
             "github",
             "calendar",
             "email",
@@ -1050,6 +1473,7 @@ def parse_config_dict(
         recurrence=_parse_recurrence(data.get("recurrence")),
         slack=_parse_slack(data.get("slack")),
         slack_realtime=_parse_slack_realtime(data.get("slack_realtime"), base_dir),
+        slack_amy_channel=_parse_slack_amy_channel(data.get("slack_amy_channel")),
         github=_parse_github(data.get("github")),
         calendar=_parse_calendar(data.get("calendar"), base_dir),
         email=_parse_email(data.get("email")),

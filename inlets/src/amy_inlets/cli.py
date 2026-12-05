@@ -13,6 +13,7 @@ from amy_inlets import __version__
 from amy_inlets.config import ConfigError, SecretError, load_config, resolve_secret, validate_config
 from amy_inlets.daemon import INLET_NAMES, InletDaemon, build_kaban_client
 from amy_inlets.dedup import DedupStore
+from amy_inlets.inlets.amy_channel import build_amy_channel_inlet
 from amy_inlets.inlets.slack import SlackApiClient, SlackApiError
 from amy_inlets.slack_realtime import (
     SlackActionDispatcher,
@@ -110,6 +111,28 @@ def build_parser() -> argparse.ArgumentParser:
     ss_p.add_argument("--config", required=True, help="Path to inlets.toml (or .yaml).")
     ss_p.add_argument("--json", action="store_true", help="Emit JSON snapshot output.")
 
+    amy_p = subparsers.add_parser(
+        "amy-channel",
+        help="Run the channel-locked #amy Slack drop-channel inlet and status sync.",
+    )
+    amy_p.add_argument("--config", required=True, help="Path to inlets.toml (or .yaml).")
+    amy_p.add_argument(
+        "--once",
+        action="store_true",
+        help="Run one #amy drop-channel poll and status-sync cycle and exit.",
+    )
+    amy_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview cards that would be created without mutating Kaban, Slack, or dedup state.",
+    )
+    amy_p.add_argument(
+        "--log-level",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+        default=None,
+        help="Override configured log level.",
+    )
+
     return parser
 
 
@@ -133,6 +156,7 @@ def _cmd_validate(config_path: str) -> int:
             ("scheduler", any(r.enabled for r in cfg.recurrence)),
             ("slack", cfg.slack.enabled),
             ("slack_realtime", cfg.slack_realtime.enabled),
+            ("slack_amy_channel", cfg.slack_amy_channel.enabled),
             ("github", cfg.github.enabled),
             ("calendar", cfg.calendar.enabled),
             ("email", cfg.email.enabled),
@@ -341,6 +365,56 @@ def _cmd_slack_snapshot(config_path: str, *, link: str, as_json: bool) -> int:
     return 0
 
 
+def _cmd_amy_channel(
+    config_path: str,
+    *,
+    once: bool,
+    dry_run: bool,
+    log_level_override: str | None,
+) -> int:
+    try:
+        cfg = load_config(config_path, validate=True)
+    except ConfigError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
+
+    ac = cfg.slack_amy_channel
+    if not ac.channel_id.strip():
+        print("Configuration error: slack_amy_channel.channel_id is required", file=sys.stderr)
+        return 2
+    if ac.backend == "mcp" and not ac.mcp_url.strip():
+        print(
+            "Configuration error: slack_amy_channel.mcp_url is required when backend = 'mcp'",
+            file=sys.stderr,
+        )
+        return 2
+    if ac.backend == "web_api" and not (ac.token_env or ac.token_cmd):
+        print(
+            "Configuration error: slack_amy_channel requires token_env or token_cmd "
+            "when backend = 'web_api'",
+            file=sys.stderr,
+        )
+        return 2
+
+    _configure_logging(log_level_override or cfg.log_level)
+
+    try:
+        inlet = build_amy_channel_inlet(cfg)
+        daemon = InletDaemon(cfg, inlets=[inlet], dry_run=dry_run)
+    except (ConfigError, SecretError) as exc:
+        print(f"Configuration/secret error: {exc}", file=sys.stderr)
+        return 2
+
+    try:
+        if once:
+            stats_list = daemon.run_once(only_inlets=["amy_channel"])
+            failed = [s for s in stats_list if not s.ok]
+            return 1 if failed else 0
+        return daemon.run_forever(only_inlets=["amy_channel"])
+    finally:
+        daemon.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -370,6 +444,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.config,
             link=args.link,
             as_json=bool(args.json),
+        )
+    if args.command == "amy-channel":
+        return _cmd_amy_channel(
+            args.config,
+            once=bool(args.once),
+            dry_run=bool(args.dry_run),
+            log_level_override=args.log_level,
         )
     parser.error(f"unknown command: {args.command}")
     return 2

@@ -31,6 +31,10 @@ class KabanRefusedError(KabanError):
         self.payload = payload or {}
 
 
+class KabanNotFoundError(KabanRefusedError):
+    """Raised when the requested Kaban board or card returns HTTP 404."""
+
+
 def _seg(value: str) -> str:
     return quote(value, safe="")
 
@@ -218,6 +222,11 @@ class KabanClient:
                 notes.append(f"- **{field_name}**: `{val}`")
                 changed = True
 
+        if "urgency" in updated and re.search(r"\burgency\b", lower_err) is not None:
+            val = updated.pop("urgency")
+            notes.append(f"- **urgency**: `{val}`")
+            changed = True
+
         card_type = updated.get("type")
         if isinstance(card_type, str) and (
             re.search(r"\btype\b", lower_err) is not None or "change, note or duty:" in lower_err
@@ -304,6 +313,9 @@ class KabanClient:
             err_msg = (
                 raw_err if isinstance(raw_err, str) else f"request refused with status {status}"
             )
-            raise KabanRefusedError(status, err_msg, parsed if isinstance(parsed, dict) else None)
+            payload_dict = parsed if isinstance(parsed, dict) else None
+            if status == 404:
+                raise KabanNotFoundError(status, err_msg, payload_dict)
+            raise KabanRefusedError(status, err_msg, payload_dict)
 
         raise KabanUnreachableError(f"{method} {path} returned HTTP {status}")
