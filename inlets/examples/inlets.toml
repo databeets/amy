@@ -239,6 +239,26 @@ emoji_arg = "name"
 reply_thread_ts_arg = "thread_ts"
 reply_text_arg = "text"
 
+# Optional OAuth 2.1 + PKCE settings for Streamable HTTP MCP endpoints (e.g. mcp_url = "https://mcp.example.com/mcp").
+# By default, `backend = "mcp"` automatically uses Amy's saved OAuth grant whenever no static
+# `token_env`, `token_cmd`, or `Authorization` entry in `mcp_headers` is configured.
+# Run `amy-inlets auth slack-amy-channel login --config /path/to/inlets.toml` to authenticate.
+# OAuth tokens are stored in macOS Keychain (`amy-inlets.mcp-oauth`, or `0o600` JSON file on Linux) — never in `inlets.toml`.
+# [slack_amy_channel.oauth]
+# enabled = true # Omit for auto mode, true to require OAuth, or false to disable OAuth
+# client_id = "" # Optional pre-registered OAuth client ID (defaults to RFC 7591 Dynamic Client Registration)
+# client_secret_env = "MCP_OAUTH_CLIENT_SECRET" # Optional confidential client secret env var (requires client_id)
+# client_secret_cmd = ["security", "find-generic-password", "-s", "amy-mcp-client-secret", "-w"]
+# scopes = [] # Optional OAuth scopes; defaults to server/WWW-Authenticate metadata scopes
+# resource = "https://mcp.example.com/mcp" # Optional RFC 8707 resource indicator URL
+# callback_host = "127.0.0.1" # Loopback callback host: "127.0.0.1", "localhost", or "::1"
+# callback_port = 0 # 0 = ephemeral loopback port, or fixed 1..65535
+# callback_path = "/callback"
+# login_timeout_seconds = 180.0
+# token_store = "auto" # "auto" (macOS Keychain on macOS, private file elsewhere), "keychain", or "file"
+# keychain_service = "amy-inlets.mcp-oauth"
+# token_file = "./state/mcp-oauth-tokens.json" # Used when token_store = "file" (or non-macOS "auto")
+
 # ---------------------------------------------------------------------------
 # GitHub PR & Schema Radar
 # Emits cards only for review requests or PRs touching schema/interface files.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import math
 import os
 import re
 import subprocess
@@ -30,14 +31,18 @@ _FORBIDDEN_SECRET_KEYS = frozenset(
         "bot_token",
         "app_token",
         "access_token",
+        "refresh_token",
+        "id_token",
         "password",
         "passwd",
         "secret",
+        "client_secret",
         "api_key",
     }
 )
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _RULE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_KEYCHAIN_SERVICE_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
 _TIME_HM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 VALID_CADENCES = frozenset({"daily", "weekly", "monthly", "interval_minutes"})
@@ -153,6 +158,27 @@ DEFAULT_AMY_URGENT_KEYWORDS: tuple[str, ...] = (
 
 VALID_AMY_CHANNEL_BACKENDS = frozenset({"web_api", "mcp"})
 VALID_AMY_SOURCE_LINK_MODES = frozenset({"original", "amy_channel", "both"})
+VALID_OAUTH_TOKEN_STORES = frozenset({"auto", "keychain", "file"})
+VALID_OAUTH_CALLBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+@dataclass(frozen=True)
+class SlackMcpOAuthConfig:
+    """Optional OAuth 2.1 + PKCE configuration for Slack MCP Streamable HTTP endpoints."""
+
+    enabled: bool | None = None
+    client_id: str | None = None
+    client_secret_env: str | None = None
+    client_secret_cmd: tuple[str, ...] = ()
+    scopes: tuple[str, ...] = ()
+    resource: str | None = None
+    callback_host: str = "127.0.0.1"
+    callback_port: int = 0
+    callback_path: str = "/callback"
+    login_timeout_seconds: float = 180.0
+    token_store: str = "auto"
+    keychain_service: str = "amy-inlets.mcp-oauth"
+    token_file: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -194,6 +220,7 @@ class SlackAmyChannelConfig:
     mcp_url: str = ""
     mcp_headers: Mapping[str, str] = field(default_factory=dict)
     mcp: SlackMcpToolsConfig = field(default_factory=SlackMcpToolsConfig)
+    oauth: SlackMcpOAuthConfig = field(default_factory=SlackMcpOAuthConfig)
     timeout_seconds: float = 15.0
     target_board: str = "personal"
     card_type: str = "note"
@@ -617,6 +644,64 @@ def validate_config(config: InletsConfig) -> list[str]:
         if ac.backend == "web_api" and not (ac.token_env or ac.token_cmd):
             errors.append("slack_amy_channel: backend = 'web_api' requires token_env or token_cmd")
 
+    oauth = ac.oauth
+    if oauth.token_store not in VALID_OAUTH_TOKEN_STORES:
+        errors.append(
+            "slack_amy_channel.oauth.token_store: must be one of "
+            f"{sorted(VALID_OAUTH_TOKEN_STORES)}, got {oauth.token_store!r}"
+        )
+    if oauth.callback_host not in VALID_OAUTH_CALLBACK_HOSTS:
+        errors.append(
+            "slack_amy_channel.oauth.callback_host: must be one of "
+            f"{sorted(VALID_OAUTH_CALLBACK_HOSTS)}, got {oauth.callback_host!r}"
+        )
+    if isinstance(oauth.callback_port, bool) or not 0 <= oauth.callback_port <= 65535:
+        errors.append(
+            f"slack_amy_channel.oauth.callback_port: must be 0..65535, got {oauth.callback_port!r}"
+        )
+    if (
+        not oauth.callback_path
+        or not oauth.callback_path.startswith("/")
+        or any(ch.isspace() for ch in oauth.callback_path)
+    ):
+        errors.append(
+            "slack_amy_channel.oauth.callback_path: must start with '/' and contain no whitespace, "
+            f"got {oauth.callback_path!r}"
+        )
+    if not math.isfinite(oauth.login_timeout_seconds) or oauth.login_timeout_seconds <= 0:
+        errors.append("slack_amy_channel.oauth.login_timeout_seconds: must be > 0")
+    if (
+        not oauth.keychain_service
+        or _KEYCHAIN_SERVICE_RE.fullmatch(oauth.keychain_service) is None
+    ):
+        errors.append(
+            "slack_amy_channel.oauth.keychain_service: must match [A-Za-z0-9._:-]+, "
+            f"got {oauth.keychain_service!r}"
+        )
+    if oauth.resource is not None and not _check_http_url(oauth.resource):
+        errors.append(f"slack_amy_channel.oauth.resource: invalid URL {oauth.resource!r}")
+    _validate_secret_source(
+        errors,
+        "slack_amy_channel.oauth",
+        oauth.client_secret_env,
+        oauth.client_secret_cmd,
+        oauth.token_file,
+        env_field="client_secret_env",
+        cmd_field="client_secret_cmd",
+    )
+    if (oauth.client_secret_env or oauth.client_secret_cmd) and not (
+        oauth.client_id and oauth.client_id.strip()
+    ):
+        errors.append(
+            "slack_amy_channel.oauth: client_secret_env/client_secret_cmd requires client_id"
+        )
+    if oauth.enabled is True and ac.backend != "mcp":
+        errors.append("slack_amy_channel.oauth.enabled = true requires backend = 'mcp'")
+    if oauth.enabled is True and (ac.token_env or ac.token_cmd):
+        errors.append(
+            "slack_amy_channel.oauth.enabled = true cannot be combined with token_env or token_cmd"
+        )
+
     # GitHub
     if not _check_http_url(config.github.api_base_url):
         errors.append(f"github.api_base_url: invalid URL {config.github.api_base_url!r}")
@@ -770,6 +855,16 @@ def _resolve_path(raw: str, base_dir: Path | None) -> Path:
     if not expanded.is_absolute() and base_dir is not None:
         return (base_dir / expanded).resolve()
     return expanded
+
+
+def _path_or_none(value: Any, path: str, base_dir: Path | None = None) -> Path | None:
+    raw = _str_or_none(value, path)
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    return _resolve_path(stripped, base_dir)
 
 
 def _resolve_feed(raw: str, base_dir: Path | None) -> str:
@@ -1085,7 +1180,102 @@ def _parse_slack_mcp_tools(raw: Any) -> SlackMcpToolsConfig:
     )
 
 
-def _parse_slack_amy_channel(raw: Any) -> SlackAmyChannelConfig:
+def _parse_slack_mcp_oauth(
+    raw: Any,
+    base_dir: Path | None = None,
+) -> SlackMcpOAuthConfig:
+    sec = _as_mapping(raw, "slack_amy_channel.oauth")
+    _reject_plaintext_secrets("slack_amy_channel.oauth", sec)
+    allowed = frozenset(
+        {
+            "enabled",
+            "client_id",
+            "client_secret_env",
+            "client_secret_cmd",
+            "scopes",
+            "resource",
+            "callback_host",
+            "callback_port",
+            "callback_path",
+            "login_timeout_seconds",
+            "token_store",
+            "keychain_service",
+            "token_file",
+        }
+    )
+    _check_known_keys(sec, allowed, "slack_amy_channel.oauth")
+    defaults = SlackMcpOAuthConfig()
+
+    enabled_raw = sec.get("enabled")
+    enabled = (
+        None
+        if enabled_raw is None
+        else _bool_val(enabled_raw, "slack_amy_channel.oauth.enabled", False)
+    )
+
+    client_id_raw = _str_or_none(sec.get("client_id"), "slack_amy_channel.oauth.client_id")
+    client_id = client_id_raw.strip() if client_id_raw else None
+    if client_id == "":
+        client_id = None
+
+    resource_raw = _str_or_none(sec.get("resource"), "slack_amy_channel.oauth.resource")
+    resource = resource_raw.strip() if resource_raw else None
+    if resource == "":
+        resource = None
+
+    return SlackMcpOAuthConfig(
+        enabled=enabled,
+        client_id=client_id,
+        client_secret_env=_str_or_none(
+            sec.get("client_secret_env"), "slack_amy_channel.oauth.client_secret_env"
+        ),
+        client_secret_cmd=_str_tuple(
+            sec.get("client_secret_cmd"), "slack_amy_channel.oauth.client_secret_cmd"
+        ),
+        scopes=_str_tuple(sec.get("scopes"), "slack_amy_channel.oauth.scopes"),
+        resource=resource,
+        callback_host=_str_val(
+            sec.get("callback_host"),
+            "slack_amy_channel.oauth.callback_host",
+            defaults.callback_host,
+        ).strip(),
+        callback_port=_int_val(
+            sec.get("callback_port"),
+            "slack_amy_channel.oauth.callback_port",
+            defaults.callback_port,
+        ),
+        callback_path=_str_val(
+            sec.get("callback_path"),
+            "slack_amy_channel.oauth.callback_path",
+            defaults.callback_path,
+        ).strip(),
+        login_timeout_seconds=_float_val(
+            sec.get("login_timeout_seconds"),
+            "slack_amy_channel.oauth.login_timeout_seconds",
+            defaults.login_timeout_seconds,
+        ),
+        token_store=_str_val(
+            sec.get("token_store"),
+            "slack_amy_channel.oauth.token_store",
+            defaults.token_store,
+        ).strip(),
+        keychain_service=_str_val(
+            sec.get("keychain_service"),
+            "slack_amy_channel.oauth.keychain_service",
+            defaults.keychain_service,
+        ).strip(),
+        token_file=_path_or_none(
+            sec.get("token_file"),
+            "slack_amy_channel.oauth.token_file",
+            base_dir,
+        ),
+    )
+
+
+def _parse_slack_amy_channel(
+    raw: Any,
+    base_dir: Path | None = None,
+) -> SlackAmyChannelConfig:
     sec = _as_mapping(raw, "slack_amy_channel")
     _reject_plaintext_secrets("slack_amy_channel", sec)
     allowed = frozenset(
@@ -1104,6 +1294,7 @@ def _parse_slack_amy_channel(raw: Any) -> SlackAmyChannelConfig:
             "mcp_url",
             "mcp_headers",
             "mcp",
+            "oauth",
             "timeout_seconds",
             "target_board",
             "card_type",
@@ -1177,6 +1368,7 @@ def _parse_slack_amy_channel(raw: Any) -> SlackAmyChannelConfig:
         mcp_url=_str_val(sec.get("mcp_url"), "slack_amy_channel.mcp_url", defaults.mcp_url).strip(),
         mcp_headers=mcp_headers,
         mcp=_parse_slack_mcp_tools(sec.get("mcp")),
+        oauth=_parse_slack_mcp_oauth(sec.get("oauth"), base_dir),
         timeout_seconds=_float_val(
             sec.get("timeout_seconds"),
             "slack_amy_channel.timeout_seconds",
@@ -1473,7 +1665,7 @@ def parse_config_dict(
         recurrence=_parse_recurrence(data.get("recurrence")),
         slack=_parse_slack(data.get("slack")),
         slack_realtime=_parse_slack_realtime(data.get("slack_realtime"), base_dir),
-        slack_amy_channel=_parse_slack_amy_channel(data.get("slack_amy_channel")),
+        slack_amy_channel=_parse_slack_amy_channel(data.get("slack_amy_channel"), base_dir),
         github=_parse_github(data.get("github")),
         calendar=_parse_calendar(data.get("calendar"), base_dir),
         email=_parse_email(data.get("email")),

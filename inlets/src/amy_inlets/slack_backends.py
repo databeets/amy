@@ -15,7 +15,8 @@ from urllib.parse import urlencode
 
 from amy_inlets import __version__
 from amy_inlets.config import SlackMcpToolsConfig
-from amy_inlets.inlets.base import DEFAULT_USER_AGENT
+
+DEFAULT_USER_AGENT = f"amy-inlets/{__version__}"
 
 logger = logging.getLogger(__name__)
 
@@ -464,6 +465,28 @@ def _extract_payload_dict_from_mcp_result(
     return {}
 
 
+@runtime_checkable
+class McpAuthProvider(Protocol):
+    """Protocol implemented by OAuth token providers for Streamable HTTP MCP clients."""
+
+    def get_access_token(self, *, require_login: bool = False) -> str | None: ...
+
+    def refresh_after_unauthorized(self, failed_token: str | None) -> str: ...
+
+
+def has_static_authorization_header(headers: Mapping[str, str] | None) -> bool:
+    """Return True when `headers` defines a non-empty `Authorization` header."""
+    if not headers:
+        return False
+    return any(
+        isinstance(key, str)
+        and key.lower() == "authorization"
+        and isinstance(val, str)
+        and bool(val.strip())
+        for key, val in headers.items()
+    )
+
+
 class SlackMcpBackend:
     """Pure-stdlib MCP Streamable HTTP JSON-RPC 2.0 client for Slack MCP servers."""
 
@@ -477,14 +500,19 @@ class SlackMcpBackend:
         tools: SlackMcpToolsConfig | None = None,
         timeout: float = 15.0,
         workspace_domain: str | None = None,
+        auth_provider: McpAuthProvider | None = None,
+        require_oauth: bool = False,
     ) -> None:
         self.mcp_url = mcp_url.strip()
         self.allowed_channel_id = (allowed_channel_id or "").strip()
-        self._token = token.strip() if token else None
+        cleaned_token = token.strip() if token else ""
+        self._token = cleaned_token or None
         self.headers: dict[str, str] = dict(headers or {})
         self.tools = tools or SlackMcpToolsConfig()
         self.timeout = timeout
         self.workspace_domain = workspace_domain
+        self._auth_provider = auth_provider
+        self._require_oauth = require_oauth
 
         self._lock = threading.Lock()
         self._initialized = False
@@ -505,6 +533,21 @@ class SlackMcpBackend:
             self._request_seq += 1
             return self._request_seq
 
+    def _has_static_auth(self) -> bool:
+        return bool(self._token) or has_static_authorization_header(self.headers)
+
+    def _static_auth_secrets(self) -> tuple[str | None, ...]:
+        secrets: list[str | None] = [self._token]
+        for key, val in self.headers.items():
+            if isinstance(key, str) and key.lower() == "authorization" and isinstance(val, str):
+                stripped = val.strip()
+                if stripped:
+                    secrets.append(val)
+                    parts = stripped.split(None, 1)
+                    if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
+                        secrets.append(parts[1].strip())
+        return tuple(secrets)
+
     def _post_jsonrpc(
         self,
         payload: Mapping[str, Any],
@@ -514,45 +557,119 @@ class SlackMcpBackend:
         if not self.mcp_url:
             raise SlackBackendError("SlackMcpBackend requires a non-empty mcp_url")
 
-        req_headers: dict[str, str] = dict(self.headers)
-        req_headers.update(
-            {
-                "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
-                "User-Agent": DEFAULT_USER_AGENT,
-            }
-        )
-        if self._token:
-            req_headers["Authorization"] = f"Bearer {self._token}"
-        if self._session_id:
-            req_headers["Mcp-Session-Id"] = self._session_id
-        if self._protocol_version:
-            req_headers["MCP-Protocol-Version"] = self._protocol_version
+        from amy_inlets.mcp_oauth import McpOAuthError, sanitize_secret_text
+
+        static_auth = self._has_static_auth()
+        use_oauth = not static_auth and self._auth_provider is not None
+        active_token: str | None = None
+        refreshed_token: str | None = None
+
+        if use_oauth:
+            assert self._auth_provider is not None
+            try:
+                raw_token = self._auth_provider.get_access_token(
+                    require_login=self._require_oauth
+                )
+            except McpOAuthError as exc:
+                raise SlackBackendError(str(exc)) from None
+            active_token = raw_token.strip() or None if isinstance(raw_token, str) else None
 
         raw_body = json.dumps(dict(payload), ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            self.mcp_url, data=raw_body, headers=req_headers, method="POST"
-        )
 
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                status = getattr(resp, "status", 200)
-                resp_headers = resp.headers
-                new_sid = resp_headers.get("Mcp-Session-Id")
-                if isinstance(new_sid, str) and new_sid.strip():
-                    self._session_id = new_sid.strip()
-                content_type = str(resp_headers.get("Content-Type") or "")
-                raw = resp.read(_MAX_RESPONSE_BYTES)
-        except urllib.error.HTTPError as exc:
-            detail = ""
-            with contextlib.suppress(OSError):
-                detail = exc.read(1024).decode("utf-8", errors="replace").strip()
-            suffix = f": {detail}" if detail else ""
-            raise SlackBackendError(
-                f"MCP request to {self.mcp_url} failed with HTTP {exc.code}{suffix}"
-            ) from None
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
-            raise SlackBackendError(f"MCP request to {self.mcp_url} failed: {exc}") from None
+        def _build_request(bearer_token: str | None) -> urllib.request.Request:
+            if static_auth:
+                req_headers: dict[str, str] = dict(self.headers)
+            else:
+                req_headers = {
+                    k: v for k, v in self.headers.items() if k.lower() != "authorization"
+                }
+            req_headers.update(
+                {
+                    "Content-Type": "application/json",
+                    "Accept": "application/json, text/event-stream",
+                    "User-Agent": DEFAULT_USER_AGENT,
+                }
+            )
+            if self._token:
+                req_headers["Authorization"] = f"Bearer {self._token}"
+            elif not static_auth and bearer_token is not None:
+                req_headers["Authorization"] = f"Bearer {bearer_token}"
+            if self._session_id:
+                req_headers["Mcp-Session-Id"] = self._session_id
+            if self._protocol_version:
+                req_headers["MCP-Protocol-Version"] = self._protocol_version
+            return urllib.request.Request(
+                self.mcp_url, data=raw_body, headers=req_headers, method="POST"
+            )
+
+        retried = False
+        current_token = active_token
+        while True:
+            req = _build_request(current_token)
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    status = getattr(resp, "status", 200)
+                    resp_headers = resp.headers
+                    new_sid = resp_headers.get("Mcp-Session-Id")
+                    if isinstance(new_sid, str) and new_sid.strip():
+                        self._session_id = new_sid.strip()
+                    content_type = str(resp_headers.get("Content-Type") or "")
+                    raw = resp.read(_MAX_RESPONSE_BYTES)
+                break
+            except urllib.error.HTTPError as exc:
+                detail = ""
+                with contextlib.suppress(OSError):
+                    detail = exc.read(1024).decode("utf-8", errors="replace").strip()
+                with contextlib.suppress(Exception):
+                    exc.close()
+
+                secrets_to_redact = (
+                    *self._static_auth_secrets(),
+                    active_token,
+                    refreshed_token,
+                )
+                safe_detail = sanitize_secret_text(detail, secrets=secrets_to_redact)
+                suffix = f": {safe_detail}" if safe_detail else ""
+
+                if exc.code == 401 and use_oauth and not retried:
+                    assert self._auth_provider is not None
+                    if active_token is None:
+                        raise SlackBackendError(
+                            f"MCP request to {self.mcp_url} failed with HTTP 401{suffix}; "
+                            "run `amy-inlets auth slack-amy-channel login --config <path>`"
+                        ) from None
+                    try:
+                        refreshed = self._auth_provider.refresh_after_unauthorized(active_token)
+                    except McpOAuthError as refresh_exc:
+                        safe_err = sanitize_secret_text(
+                            str(refresh_exc),
+                            secrets=secrets_to_redact,
+                        )
+                        raise SlackBackendError(safe_err) from None
+                    if not isinstance(refreshed, str) or not refreshed.strip():
+                        raise SlackBackendError(
+                            "MCP OAuth token refresh returned an empty access token"
+                        ) from None
+                    refreshed_token = refreshed.strip()
+                    current_token = refreshed_token
+                    retried = True
+                    continue
+
+                raise SlackBackendError(
+                    f"MCP request to {self.mcp_url} failed with HTTP {exc.code}{suffix}"
+                ) from None
+            except (urllib.error.URLError, OSError, TimeoutError) as exc:
+                safe_err = sanitize_secret_text(
+                    str(exc),
+                    secrets=(
+                        *self._static_auth_secrets(),
+                        active_token,
+                        refreshed_token,
+                    ),
+                )
+                raise SlackBackendError(
+                    f"MCP request to {self.mcp_url} failed: {safe_err}"
+                ) from None
 
         if not 200 <= status < 300:
             raise SlackBackendError(f"MCP request failed with HTTP {status}")
@@ -790,6 +907,7 @@ class SlackMcpBackend:
 
 
 __all__ = [
+    "McpAuthProvider",
     "SlackBackendError",
     "SlackChannelBackend",
     "SlackMcpBackend",

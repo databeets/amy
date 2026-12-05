@@ -5,10 +5,11 @@ from __future__ import annotations
 import html
 import logging
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 from amy_inlets.config import (
@@ -22,12 +23,17 @@ from amy_inlets.dedup import CardPublisher, DedupStore
 from amy_inlets.kaban_client import KabanClient, KabanError, KabanNotFoundError
 from amy_inlets.models import InletItem, InletRunStats, sanitize_single_line
 from amy_inlets.slack_backends import (
+    McpAuthProvider,
     SlackBackendError,
     SlackChannelBackend,
     SlackMcpBackend,
     SlackWebApiBackend,
+    has_static_authorization_header,
 )
 from amy_inlets.slack_snapshot import SlackPermalink, extract_linked_urls, parse_slack_permalink
+
+if TYPE_CHECKING:
+    from amy_inlets.mcp_oauth import McpOAuthManager, OAuthTokenStore
 
 logger = logging.getLogger(__name__)
 
@@ -368,7 +374,54 @@ def parse_amy_channel_message(
     )
 
 
-def build_amy_channel_backend(config: SlackAmyChannelConfig) -> SlackChannelBackend:
+def build_amy_channel_oauth_manager(
+    config: SlackAmyChannelConfig,
+    *,
+    state_dir: Path | None = None,
+    token_store: OAuthTokenStore | None = None,
+    clock: Callable[[], float] | None = None,
+) -> McpOAuthManager:
+    """Build a configured `McpOAuthManager` for `slack_amy_channel` (`backend = 'mcp'`)."""
+    if config.backend != "mcp":
+        raise ConfigError("slack_amy_channel.backend must be 'mcp' to build MCP OAuth manager")
+    if not config.mcp_url.strip():
+        raise ConfigError("slack_amy_channel.mcp_url is required when backend = 'mcp'")
+
+    from amy_inlets.mcp_oauth import McpOAuthManager, build_oauth_token_store
+
+    effective_state_dir = state_dir or InletsConfig().state_dir
+    active_store = (
+        token_store
+        if token_store is not None
+        else build_oauth_token_store(config.oauth, state_dir=effective_state_dir)
+    )
+    if clock is not None:
+        return McpOAuthManager(
+            config.mcp_url,
+            config.oauth,
+            active_store,
+            profile="slack-amy-channel",
+            timeout=config.timeout_seconds,
+            headers=config.mcp_headers,
+            clock=clock,
+        )
+    return McpOAuthManager(
+        config.mcp_url,
+        config.oauth,
+        active_store,
+        profile="slack-amy-channel",
+        timeout=config.timeout_seconds,
+        headers=config.mcp_headers,
+    )
+
+
+def build_amy_channel_backend(
+    config: SlackAmyChannelConfig,
+    *,
+    state_dir: Path | None = None,
+    token_store: OAuthTokenStore | None = None,
+    auth_provider: McpAuthProvider | None = None,
+) -> SlackChannelBackend:
     """Build the configured SlackChannelBackend (`web_api` or `mcp`) locked to channel_id."""
     if not config.channel_id.strip():
         raise ConfigError("slack_amy_channel.channel_id is required")
@@ -382,6 +435,19 @@ def build_amy_channel_backend(config: SlackAmyChannelConfig) -> SlackChannelBack
             required=bool(config.token_env or config.token_cmd),
             label="slack_amy_channel.token",
         )
+        static_auth_header = has_static_authorization_header(config.mcp_headers)
+        active_auth_provider = auth_provider
+        if (
+            active_auth_provider is None
+            and token is None
+            and not static_auth_header
+            and config.oauth.enabled is not False
+        ):
+            active_auth_provider = build_amy_channel_oauth_manager(
+                config,
+                state_dir=state_dir,
+                token_store=token_store,
+            )
         return SlackMcpBackend(
             config.mcp_url,
             allowed_channel_id=config.channel_id,
@@ -390,6 +456,8 @@ def build_amy_channel_backend(config: SlackAmyChannelConfig) -> SlackChannelBack
             tools=config.mcp,
             timeout=config.timeout_seconds,
             workspace_domain=config.workspace_domain,
+            auth_provider=active_auth_provider,
+            require_oauth=(config.oauth.enabled is True),
         )
 
     if config.backend == "web_api":
@@ -960,7 +1028,11 @@ def build_amy_channel_inlet(
 ) -> AmyChannelInlet:
     """Construct an AmyChannelInlet from a loaded InletsConfig."""
     ac = config.slack_amy_channel
-    active_backend = backend or build_amy_channel_backend(ac)
+    active_backend = (
+        backend
+        if backend is not None
+        else build_amy_channel_backend(ac, state_dir=config.state_dir)
+    )
     web_url = ac.kaban_web_url or config.kaban.url
     return AmyChannelInlet(
         ac,
@@ -978,6 +1050,7 @@ __all__ = [
     "ParsedAmyChannelMessage",
     "build_amy_channel_backend",
     "build_amy_channel_inlet",
+    "build_amy_channel_oauth_manager",
     "build_kaban_card_url",
     "parse_amy_channel_message",
 ]

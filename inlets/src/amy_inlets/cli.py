@@ -1,4 +1,4 @@
-"""Command-line interface for `amy-inlets` (`run`, `validate`, `status`, `slack-*`)."""
+"""Command-line interface for `amy-inlets` (`run`, `validate`, `status`, `slack-*`, `auth`)."""
 
 from __future__ import annotations
 
@@ -7,14 +7,18 @@ import json
 import logging
 import sys
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 from amy_inlets import __version__
 from amy_inlets.config import ConfigError, SecretError, load_config, resolve_secret, validate_config
 from amy_inlets.daemon import INLET_NAMES, InletDaemon, build_kaban_client
 from amy_inlets.dedup import DedupStore
-from amy_inlets.inlets.amy_channel import build_amy_channel_inlet
+from amy_inlets.inlets.amy_channel import build_amy_channel_inlet, build_amy_channel_oauth_manager
 from amy_inlets.inlets.slack import SlackApiClient, SlackApiError
+from amy_inlets.mcp_oauth import McpOAuthError
+from amy_inlets.slack_backends import has_static_authorization_header
 from amy_inlets.slack_realtime import (
     SlackActionDispatcher,
     SlackRealtimePoller,
@@ -133,6 +137,42 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override configured log level.",
     )
 
+    auth_p = subparsers.add_parser(
+        "auth",
+        help="Authenticate or inspect OAuth credentials for an inlet integration.",
+    )
+    auth_p.add_argument(
+        "target",
+        choices=("slack-amy-channel",),
+        help="Target integration profile to authenticate.",
+    )
+    auth_p.add_argument(
+        "action",
+        nargs="?",
+        choices=("login", "status", "logout"),
+        default="login",
+        help="OAuth action to run (default: login).",
+    )
+    auth_p.add_argument("--config", required=True, help="Path to inlets.toml (or .yaml).")
+    auth_p.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Print the login URL instead of automatically launching a browser.",
+    )
+    auth_p.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Override OAuth callback wait timeout in seconds.",
+    )
+    auth_p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    auth_p.add_argument(
+        "--log-level",
+        choices=("DEBUG", "INFO", "WARNING", "ERROR"),
+        default=None,
+        help="Override configured log level.",
+    )
+
     return parser
 
 
@@ -230,6 +270,9 @@ def _cmd_run(
     except SecretError as exc:
         print(f"Secret resolution error: {exc}", file=sys.stderr)
         return 2
+    except McpOAuthError as exc:
+        print(f"OAuth error: {exc}", file=sys.stderr)
+        return 1
 
     try:
         if once:
@@ -404,6 +447,9 @@ def _cmd_amy_channel(
     except (ConfigError, SecretError) as exc:
         print(f"Configuration/secret error: {exc}", file=sys.stderr)
         return 2
+    except McpOAuthError as exc:
+        print(f"OAuth error: {exc}", file=sys.stderr)
+        return 1
 
     try:
         if once:
@@ -413,6 +459,209 @@ def _cmd_amy_channel(
         return daemon.run_forever(only_inlets=["amy_channel"])
     finally:
         daemon.close()
+
+
+def _format_epoch_utc(epoch: Any) -> str:
+    if epoch is None or isinstance(epoch, bool) or not isinstance(epoch, (int, float)):
+        return "none"
+    try:
+        return datetime.fromtimestamp(float(epoch), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    except (ValueError, OverflowError, OSError):
+        return str(epoch)
+
+
+def _cmd_auth(
+    config_path: str,
+    *,
+    target: str,
+    action: str,
+    no_browser: bool,
+    timeout: float | None,
+    as_json: bool,
+    log_level_override: str | None,
+) -> int:
+    try:
+        cfg = load_config(config_path, validate=True)
+    except ConfigError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
+
+    _configure_logging(log_level_override or cfg.log_level)
+
+    if target != "slack-amy-channel":
+        print(f"Configuration error: unsupported auth target {target!r}", file=sys.stderr)
+        return 2
+
+    ac = cfg.slack_amy_channel
+    if ac.backend != "mcp":
+        print(
+            "Configuration error: slack_amy_channel.backend must be 'mcp' for OAuth",
+            file=sys.stderr,
+        )
+        return 2
+    if not ac.mcp_url.strip():
+        print(
+            "Configuration error: slack_amy_channel.mcp_url is required when backend = 'mcp'",
+            file=sys.stderr,
+        )
+        return 2
+
+    has_static_token = bool(ac.token_env or ac.token_cmd)
+    has_static_header = has_static_authorization_header(ac.mcp_headers)
+    static_auth_configured = has_static_token or has_static_header
+
+    if action == "login" and ac.oauth.enabled is False:
+        print(
+            "Configuration error: slack_amy_channel.oauth.enabled is false",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        manager = build_amy_channel_oauth_manager(ac, state_dir=cfg.state_dir)
+    except (ConfigError, SecretError) as exc:
+        print(f"Configuration/secret error: {exc}", file=sys.stderr)
+        return 2
+    except McpOAuthError as exc:
+        print(f"OAuth error: {exc}", file=sys.stderr)
+        return 1
+
+    if action == "login":
+        if static_auth_configured:
+            print(
+                "Note: static bearer token or Authorization header is configured and takes "
+                "precedence over OAuth while present.",
+                file=sys.stderr,
+            )
+
+        def _print_auth_url(url: str) -> None:
+            print(f"Open this URL in your browser to authenticate:\n  {url}", flush=True)
+
+        try:
+            record = manager.login(
+                open_browser=not no_browser,
+                timeout_override=timeout,
+                url_callback=_print_auth_url,
+            )
+        except (ConfigError, SecretError) as exc:
+            print(f"Configuration/secret error: {exc}", file=sys.stderr)
+            return 2
+        except McpOAuthError as exc:
+            print(f"OAuth login failed: {exc}", file=sys.stderr)
+            return 1
+
+        refresh_status = "stored" if record.refresh_token else "none"
+        if as_json:
+            safe_meta: dict[str, Any] = {
+                "target": target,
+                "authenticated": True,
+                "mcp_url": record.mcp_url,
+                "issuer": record.issuer,
+                "client_id": record.client_id,
+                "token_store": manager.token_store.backend_name,
+                "expires_at": record.expires_at,
+                "refresh_token": refresh_status,
+            }
+            if record.scope:
+                safe_meta["scope"] = record.scope
+            print(json.dumps(safe_meta, indent=2))
+            return 0
+
+        print(f"Authenticated {target} MCP OAuth:")
+        print(f"  MCP URL: {record.mcp_url}")
+        print(f"  Issuer: {record.issuer or '(unspecified)'}")
+        print(f"  Client ID: {record.client_id or '(unspecified)'}")
+        print(f"  Token store: {manager.token_store.backend_name}")
+        print(f"  Expires at: {_format_epoch_utc(record.expires_at)}")
+        print(f"  Refresh token: {refresh_status}")
+        if record.scope:
+            print(f"  Scope: {record.scope}")
+        return 0
+
+    if action == "status":
+        try:
+            oauth_status = dict(manager.status())
+        except McpOAuthError as exc:
+            print(f"OAuth status error: {exc}", file=sys.stderr)
+            return 1
+
+        for secret_key in ("access_token", "refresh_token", "client_secret"):
+            oauth_status.pop(secret_key, None)
+
+        authenticated = bool(oauth_status.get("authenticated"))
+        if has_static_token:
+            auth_mode = "static_token"
+        elif has_static_header:
+            auth_mode = "static_header"
+        elif authenticated:
+            auth_mode = "oauth"
+        else:
+            auth_mode = "none"
+
+        payload: dict[str, Any] = {
+            **oauth_status,
+            "target": target,
+            "static_auth_configured": static_auth_configured,
+            "auth_mode": auth_mode,
+        }
+        is_ready = authenticated or static_auth_configured
+
+        if as_json:
+            print(json.dumps(payload, indent=2))
+            return 0 if is_ready else 1
+
+        print(f"Auth status ({target}):")
+        print(f"  MCP URL: {payload['mcp_url']}")
+        print(f"  Auth mode: {auth_mode}")
+        print(f"  Static auth configured: {'yes' if static_auth_configured else 'no'}")
+        print(f"  Token store: {payload['token_store']}")
+        print(f"  OAuth authenticated: {'yes' if authenticated else 'no'}")
+        if authenticated:
+            print(f"  Issuer: {payload.get('issuer') or '(unspecified)'}")
+            print(f"  Client ID: {payload.get('client_id') or '(unspecified)'}")
+            print(f"  Expires at: {_format_epoch_utc(payload.get('expires_at'))}")
+            print(f"  Expired: {payload.get('expired')}")
+            refresh_state = "stored" if payload.get("has_refresh_token") else "none"
+            print(f"  Refresh token: {refresh_state}")
+            if payload.get("scope"):
+                print(f"  Scope: {payload['scope']}")
+        return 0 if is_ready else 1
+
+    if action == "logout":
+        try:
+            removed = manager.logout()
+        except McpOAuthError as exc:
+            print(f"OAuth logout error: {exc}", file=sys.stderr)
+            return 1
+
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "target": target,
+                        "mcp_url": manager.mcp_url,
+                        "token_store": manager.token_store.backend_name,
+                        "removed": removed,
+                    },
+                    indent=2,
+                )
+            )
+            return 0
+
+        if removed:
+            print(
+                f"Removed saved OAuth credentials for {manager.mcp_url} "
+                f"({manager.token_store.backend_name})."
+            )
+        else:
+            print(
+                f"No saved OAuth credentials found for {manager.mcp_url} "
+                f"({manager.token_store.backend_name})."
+            )
+        return 0
+
+    print(f"Configuration error: unknown auth action {action!r}", file=sys.stderr)
+    return 2
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -450,6 +699,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.config,
             once=bool(args.once),
             dry_run=bool(args.dry_run),
+            log_level_override=args.log_level,
+        )
+    if args.command == "auth":
+        return _cmd_auth(
+            args.config,
+            target=args.target,
+            action=args.action,
+            no_browser=bool(args.no_browser),
+            timeout=args.timeout,
+            as_json=bool(args.json),
             log_level_override=args.log_level,
         )
     parser.error(f"unknown command: {args.command}")

@@ -15,7 +15,9 @@ from amy_inlets.config import (
     KabanConfig,
     RecurrenceRule,
     SecretError,
+    SlackAmyChannelConfig,
     SlackConfig,
+    SlackMcpOAuthConfig,
     SlackRouteRule,
     load_config,
     parse_config_dict,
@@ -252,6 +254,184 @@ title = "Standup prep {date}"
             else:
                 cfg = load_config(yml)
                 self.assertEqual(cfg.timezone, "UTC")
+
+    def test_slack_amy_channel_oauth_full_config_parses_and_validates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            p = base / "inlets.toml"
+            p.write_text(
+                """
+[slack_amy_channel]
+enabled = true
+backend = "mcp"
+channel_id = "C_AMY"
+mcp_url = "https://mcp.example.com/mcp"
+
+[slack_amy_channel.oauth]
+enabled = true
+client_id = "amy-mcp-client"
+client_secret_env = "MCP_CLIENT_SECRET"
+client_secret_cmd = ["security", "find-generic-password", "-s", "mcp-client", "-w"]
+scopes = ["channels:read", "reactions:write"]
+resource = "https://mcp.example.com/mcp"
+callback_host = "127.0.0.1"
+callback_port = 8400
+callback_path = "/oauth/callback"
+login_timeout_seconds = 120.5
+token_store = "file"
+keychain_service = "amy-inlets.mcp-oauth.test"
+token_file = "tokens/mcp-oauth.json"
+""",
+                encoding="utf-8",
+            )
+            cfg = load_config(p)
+            oauth = cfg.slack_amy_channel.oauth
+            self.assertTrue(oauth.enabled)
+            self.assertEqual(oauth.client_id, "amy-mcp-client")
+            self.assertEqual(oauth.client_secret_env, "MCP_CLIENT_SECRET")
+            self.assertEqual(
+                oauth.client_secret_cmd,
+                ("security", "find-generic-password", "-s", "mcp-client", "-w"),
+            )
+            self.assertEqual(oauth.scopes, ("channels:read", "reactions:write"))
+            self.assertEqual(oauth.resource, "https://mcp.example.com/mcp")
+            self.assertEqual(oauth.callback_host, "127.0.0.1")
+            self.assertEqual(oauth.callback_port, 8400)
+            self.assertEqual(oauth.callback_path, "/oauth/callback")
+            self.assertEqual(oauth.login_timeout_seconds, 120.5)
+            self.assertEqual(oauth.token_store, "file")
+            self.assertEqual(oauth.keychain_service, "amy-inlets.mcp-oauth.test")
+            self.assertEqual(oauth.token_file, (base / "tokens" / "mcp-oauth.json").resolve())
+            self.assertEqual(validate_config(cfg), [])
+
+            for host in ("localhost", "::1"):
+                for store_mode in ("auto", "keychain", "file"):
+                    variant = InletsConfig(
+                        slack_amy_channel=SlackAmyChannelConfig(
+                            enabled=True,
+                            backend="mcp",
+                            channel_id="C_AMY",
+                            mcp_url="https://mcp.example.com/mcp",
+                            oauth=SlackMcpOAuthConfig(
+                                enabled=True,
+                                callback_host=host,
+                                token_store=store_mode,
+                            ),
+                        )
+                    )
+                    self.assertEqual(validate_config(variant), [])
+
+    def test_slack_amy_channel_oauth_rejects_plaintext_secrets_and_unknown_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "inlets.toml"
+            for secret_key in ("client_secret", "refresh_token", "id_token", "access_token"):
+                p.write_text(
+                    f'[slack_amy_channel.oauth]\n{secret_key} = "super-secret"\n',
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ConfigError) as ctx:
+                    load_config(p)
+                self.assertIn(
+                    f"plaintext secret key 'slack_amy_channel.oauth.{secret_key}' is forbidden",
+                    str(ctx.exception),
+                )
+
+            p.write_text(
+                '[slack_amy_channel.oauth]\nclient_ids = "typo-key"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ConfigError) as ctx_unknown:
+                load_config(p)
+            self.assertIn(
+                "slack_amy_channel.oauth: unknown configuration key",
+                str(ctx_unknown.exception),
+            )
+            self.assertIn("client_ids", str(ctx_unknown.exception))
+
+    def test_slack_amy_channel_oauth_validation_errors(self) -> None:
+        web_api_cfg = InletsConfig(
+            slack_amy_channel=SlackAmyChannelConfig(
+                enabled=True,
+                backend="web_api",
+                channel_id="C_AMY",
+                token_env="SLACK_BOT_TOKEN",
+                oauth=SlackMcpOAuthConfig(enabled=True),
+            )
+        )
+        self.assertIn(
+            "slack_amy_channel.oauth.enabled = true requires backend = 'mcp'",
+            "\n".join(validate_config(web_api_cfg)),
+        )
+
+        for static_kwargs in (
+            {"token_env": "STATIC_MCP_TOKEN"},
+            {"token_cmd": ("echo", "static-mcp-token")},
+        ):
+            static_conflict = InletsConfig(
+                slack_amy_channel=SlackAmyChannelConfig(
+                    enabled=True,
+                    backend="mcp",
+                    channel_id="C_AMY",
+                    mcp_url="https://mcp.example.com/mcp",
+                    oauth=SlackMcpOAuthConfig(enabled=True),
+                    **static_kwargs,
+                )
+            )
+            self.assertIn(
+                "slack_amy_channel.oauth.enabled = true cannot be combined with "
+                "token_env or token_cmd",
+                "\n".join(validate_config(static_conflict)),
+            )
+
+        bad_oauth_cfg = InletsConfig(
+            slack_amy_channel=SlackAmyChannelConfig(
+                enabled=True,
+                backend="mcp",
+                channel_id="C_AMY",
+                mcp_url="https://mcp.example.com/mcp",
+                oauth=SlackMcpOAuthConfig(
+                    enabled=True,
+                    client_id=None,
+                    client_secret_env="CLIENT_SECRET",
+                    callback_host="0.0.0.0",
+                    callback_port=70000,
+                    callback_path="callback",
+                    login_timeout_seconds=0.0,
+                    token_store="redis",
+                    keychain_service="bad service",
+                    resource="ftp://bad.example.com",
+                ),
+            )
+        )
+        errors = "\n".join(validate_config(bad_oauth_cfg))
+        self.assertIn(
+            "slack_amy_channel.oauth: client_secret_env/client_secret_cmd requires client_id",
+            errors,
+        )
+        self.assertIn("slack_amy_channel.oauth.callback_host:", errors)
+        self.assertIn("slack_amy_channel.oauth.callback_port:", errors)
+        self.assertIn("slack_amy_channel.oauth.callback_path:", errors)
+        self.assertIn("slack_amy_channel.oauth.login_timeout_seconds:", errors)
+        self.assertIn("slack_amy_channel.oauth.token_store:", errors)
+        self.assertIn("slack_amy_channel.oauth.keychain_service:", errors)
+        self.assertIn("slack_amy_channel.oauth.resource:", errors)
+
+        cmd_without_cid = InletsConfig(
+            slack_amy_channel=SlackAmyChannelConfig(
+                enabled=True,
+                backend="mcp",
+                channel_id="C_AMY",
+                mcp_url="https://mcp.example.com/mcp",
+                oauth=SlackMcpOAuthConfig(
+                    client_id="   ",
+                    client_secret_cmd=("echo", "secret"),
+                ),
+            )
+        )
+        self.assertIn(
+            "slack_amy_channel.oauth: client_secret_env/client_secret_cmd requires client_id",
+            "\n".join(validate_config(cmd_without_cid)),
+        )
 
 
 if __name__ == "__main__":

@@ -68,12 +68,36 @@ Or install as an editable CLI tool (`uv tool install --editable ./inlets` or `pi
   - Parses forwarded Slack messages, pasted permalinks, and plain notes; detects explicit urgency keywords in the owner's comment (`up-next` + `urgency=3` vs `backlog` + `urgency=1`).
   - Optionally adds `processed_emoji` and replies in-thread with card ID and clickable Kaban URL, strictly locked to `channel_id`.
   - Syncs Kaban completion (`done` / `archive` -> `completed_emoji`) and discard/delete (`discarded` / `wont-do` / 404 -> `discarded_emoji`) back to `#amy`.
+- `amy-inlets auth slack-amy-channel [login|status|logout] --config <path> [--no-browser] [--timeout <sec>] [--json]`: Manage OAuth 2.1 + PKCE credentials for `[slack_amy_channel]` (`backend = "mcp"`).
 - `amy-inlets slack-watch --config <path> [--once] [--dry-run] [--replay <jsonl>]`: Poll read-only Slack user reactions (`reactions.list`) and VIP DMs (`conversations.list` / `conversations.history`) or replay a recorded `slack-actions.jsonl` stream deterministically:
   - Self reaction matching `capture_emoji` (default `zap`) -> opens `amy://capture?link=...&channel=...&ts=...&preview=...`.
   - Self reaction matching `park_emoji` (default `pushpin`) -> fetches full thread + optional linked docs and creates a silent `duty:parked` card on `target_board`/`park_lane` (default `personal`/`inbox`).
   - VIP DM/mention from `vip_user_ids` / `vip_users_file` -> triggers `amy://notify?title=...&body=...&link=...` (with optional macOS `osascript` fallback).
   - Strictly enforces `reacting_user == self_user_id`, deduplicates on `slack-action:<action>:<channel_id>:<ts>`, and appends accepted events to `<state_dir>/slack-actions.jsonl`.
 - `amy-inlets slack-snapshot --link <permalink> --config <path> [--json]`: Deterministically fetch a Slack message/thread snapshot (`conversations.replies` with `conversations.history` fallback and cached `users.info` display names), extract linked URLs (flagging Google Docs), optionally invoke `doc_fetch_cmd`, and print self-contained Markdown or JSON.
+
+## MCP OAuth 2.1 + PKCE (`slack_amy_channel`)
+
+When `[slack_amy_channel]` uses `backend = "mcp"` with an OAuth-protected Streamable HTTP endpoint (such as `mcp_url = "https://mcp.example.com/mcp"`), `amy-inlets` supports pure-stdlib OAuth 2.1 + PKCE:
+
+- **Discovery & registration**: Discovers RFC 9728 Protected Resource Metadata (`WWW-Authenticate` / `/.well-known/oauth-protected-resource`) and RFC 8414 / OpenID Connect Authorization Server metadata, enforces PKCE `S256`, and registers via RFC 7591 Dynamic Client Registration (or uses a pre-registered `[slack_amy_channel.oauth].client_id` with optional `client_secret_env` / `client_secret_cmd`).
+- **Isolated credential storage**: Tokens are stored in macOS Keychain under service `amy-inlets.mcp-oauth` (`keychain_service` configurable, isolated from OpenCode and MCP Inspector) keyed by profile + normalized `mcp_url`, or in a `0o600` JSON file (`<state_dir>/mcp-oauth-tokens.json`) when `token_store = "file"` or on non-macOS hosts. Plaintext tokens in `inlets.toml` are rejected.
+- **Refresh rotation & 401 retry**: Proactively refreshes expiring tokens, persists rotated `refresh_token` grants back to the store, and performs a single automatic refresh + retry on HTTP `401`.
+- **Auth precedence & static fallback**: Static bearer credentials (`token_env`, `token_cmd`, or an `Authorization` entry in `mcp_headers`) always take precedence over OAuth. When no static auth is configured and `oauth.enabled` is not `false`, `backend = "mcp"` automatically uses Amy's saved OAuth grant.
+
+```sh
+# 1. Authenticate interactively via loopback browser callback (or --no-browser for headless copy/paste)
+PYTHONPATH=inlets/src python3 -m amy_inlets auth slack-amy-channel login --config /path/to/amy-inlets/inlets.toml
+
+# 2. Check saved OAuth status / active auth mode (never prints secrets)
+PYTHONPATH=inlets/src python3 -m amy_inlets auth slack-amy-channel status --config /path/to/amy-inlets/inlets.toml
+
+# 3. Verify MCP connectivity and card parsing without mutating Kaban, Slack, or dedup.db
+PYTHONPATH=inlets/src python3 -m amy_inlets amy-channel --config /path/to/amy-inlets/inlets.toml --once --dry-run
+
+# 4. Revoke/delete saved local OAuth credentials for the configured mcp_url
+PYTHONPATH=inlets/src python3 -m amy_inlets auth slack-amy-channel logout --config /path/to/amy-inlets/inlets.toml
+```
 
 ## Service Templates
 

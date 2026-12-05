@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import io
 import json
 import os
 import tempfile
 import threading
 import unittest
+import urllib.request
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -15,12 +18,13 @@ from typing import Any
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
-from amy_inlets.cli import main
+from amy_inlets.cli import build_parser, main
 from amy_inlets.config import (
     ConfigError,
     InletsConfig,
     KabanConfig,
     SlackAmyChannelConfig,
+    SlackMcpOAuthConfig,
     SlackMcpToolsConfig,
     load_config,
     parse_config_dict,
@@ -30,11 +34,25 @@ from amy_inlets.daemon import InletDaemon
 from amy_inlets.dedup import DedupStore
 from amy_inlets.inlets.amy_channel import (
     AmyChannelInlet,
+    build_amy_channel_backend,
+    build_amy_channel_inlet,
+    build_amy_channel_oauth_manager,
     build_kaban_card_url,
     parse_amy_channel_message,
 )
 from amy_inlets.kaban_client import KabanClient, KabanNotFoundError
-from amy_inlets.slack_backends import SlackMcpBackend, SlackWebApiBackend
+from amy_inlets.mcp_oauth import (
+    InMemoryTokenStore,
+    McpOAuthError,
+    McpOAuthLoginRequiredError,
+    McpOAuthManager,
+)
+from amy_inlets.slack_backends import (
+    McpAuthProvider,
+    SlackBackendError,
+    SlackMcpBackend,
+    SlackWebApiBackend,
+)
 from tests.fake_kaban import FakeKabanServer, FakeKabanState
 
 
@@ -176,6 +194,10 @@ class _FakeMcpState:
         self.session_id = "mcp-sess-42"
         self.expected_token: str | None = None
         self.expected_header: tuple[str, str] | None = None
+        self.www_authenticate: str | None = None
+        self.echo_auth_in_error: bool = False
+        self.forced_http_status: int | None = None
+        self.post_auth_headers: list[str | None] = []
         self.response_mode: str = "structured"  # "structured" | "json_text" | "plaintext"
         self.sse_methods: set[str] = set()
         self.unsupported_tools: set[str] = set()
@@ -217,12 +239,22 @@ class _FakeMcpServer:
             def log_message(self, format: str, *args: object) -> None:  # noqa: A002
                 _ = (format, args)
 
-            def _send_json(self, status: int, payload: dict[str, Any], *, sid: str | None) -> None:
+            def _send_json(
+                self,
+                status: int,
+                payload: dict[str, Any],
+                *,
+                sid: str | None,
+                extra_headers: dict[str, str] | None = None,
+            ) -> None:
                 raw = json.dumps(payload).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
                 if sid:
                     self.send_header("Mcp-Session-Id", sid)
+                if extra_headers:
+                    for hk, hv in extra_headers.items():
+                        self.send_header(hk, hv)
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -245,10 +277,29 @@ class _FakeMcpServer:
                     self._send_json(200, payload, sid=sid)
 
             def do_POST(self) -> None:  # noqa: N802
+                auth_header = self.headers.get("Authorization")
+                with state.lock:
+                    state.post_auth_headers.append(auth_header)
+                if state.forced_http_status is not None:
+                    detail = (
+                        f"forced error token={auth_header}" if state.echo_auth_in_error else "err"
+                    )
+                    self._send_json(state.forced_http_status, {"error": detail}, sid=None)
+                    return
                 if state.expected_token is not None and (
-                    self.headers.get("Authorization") != f"Bearer {state.expected_token}"
+                    auth_header != f"Bearer {state.expected_token}"
                 ):
-                    self._send_json(401, {"error": "unauthorized"}, sid=None)
+                    extra = (
+                        {"WWW-Authenticate": state.www_authenticate}
+                        if state.www_authenticate
+                        else None
+                    )
+                    err_payload = (
+                        {"error": f"invalid bearer {auth_header}"}
+                        if state.echo_auth_in_error
+                        else {"error": "unauthorized"}
+                    )
+                    self._send_json(401, err_payload, sid=None, extra_headers=extra)
                     return
                 if state.expected_header is not None:
                     hk, hv = state.expected_header
@@ -1301,6 +1352,855 @@ target_board = "personal"
             srv.shutdown()
             srv.server_close()
             thread.join(timeout=2.0)
+
+
+class _FakeOAuthState:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.code_challenges: dict[str, str] = {}
+        self.issued_refresh_tokens: set[str] = set()
+        self.token_counter = 0
+        self.fail_token_exchange = False
+        self.last_redirect_uri: str | None = None
+        self.last_resource: str | None = None
+
+
+class _FakeOAuthAsServer:
+    def __init__(self, state: _FakeOAuthState | None = None) -> None:
+        self.state = state or _FakeOAuthState()
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
+        self.base_url = f"http://127.0.0.1:{self._server.server_port}"
+        self.mcp_url: str = ""
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def __enter__(self) -> _FakeOAuthAsServer:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=2.0)
+
+    def _make_handler(self) -> type[BaseHTTPRequestHandler]:
+        srv = self
+        state = self.state
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                _ = (format, args)
+
+            def _send(self, status: int, payload: dict[str, Any]) -> None:
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:  # noqa: N802
+                path = urlsplit(self.path).path
+                if path.startswith("/.well-known/oauth-protected-resource"):
+                    self._send(
+                        200,
+                        {
+                            "resource": srv.mcp_url or "https://mcp.example.com/mcp",
+                            "authorization_servers": [srv.base_url],
+                            "scopes_supported": ["channels:read"],
+                        },
+                    )
+                    return
+                if path == "/.well-known/oauth-authorization-server":
+                    self._send(
+                        200,
+                        {
+                            "issuer": srv.base_url,
+                            "authorization_endpoint": f"{srv.base_url}/authorize",
+                            "token_endpoint": f"{srv.base_url}/token",
+                            "registration_endpoint": f"{srv.base_url}/register",
+                            "code_challenge_methods_supported": ["S256"],
+                            "token_endpoint_auth_methods_supported": ["none", "client_secret_post"],
+                            "grant_types_supported": ["authorization_code", "refresh_token"],
+                        },
+                    )
+                    return
+                self._send(404, {"error": "not_found"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                path = urlsplit(self.path).path
+                length = int(self.headers.get("Content-Length") or "0")
+                raw_body = self.rfile.read(length).decode("utf-8")
+                if path == "/register":
+                    self._send(
+                        201,
+                        {
+                            "client_id": "dcr-client-example",
+                            "token_endpoint_auth_method": "none",
+                        },
+                    )
+                    return
+
+                if path == "/token":
+                    if state.fail_token_exchange:
+                        self._send(400, {"error": "invalid_grant", "error_description": "bad"})
+                        return
+                    form = {k: v[0] for k, v in parse_qs(raw_body, keep_blank_values=True).items()}
+                    grant_type = form.get("grant_type")
+                    if grant_type == "authorization_code":
+                        code = form.get("code", "")
+                        verifier = form.get("code_verifier", "")
+                        with state.lock:
+                            expected_challenge = state.code_challenges.pop(code, None)
+                            state.last_redirect_uri = form.get("redirect_uri")
+                            state.last_resource = form.get("resource")
+                        digest = hashlib.sha256(verifier.encode("ascii")).digest()
+                        actual_challenge = (
+                            base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+                        )
+                        if not expected_challenge or actual_challenge != expected_challenge:
+                            self._send(400, {"error": "invalid_grant"})
+                            return
+                        with state.lock:
+                            state.token_counter += 1
+                            idx = state.token_counter
+                            refresh_tok = f"oauth-refresh-secret-{idx}"
+                            state.issued_refresh_tokens.add(refresh_tok)
+                        self._send(
+                            200,
+                            {
+                                "access_token": f"oauth-access-secret-{idx}",
+                                "refresh_token": refresh_tok,
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                                "scope": "channels:read",
+                            },
+                        )
+                        return
+
+                    if grant_type == "refresh_token":
+                        ref_tok = form.get("refresh_token", "")
+                        with state.lock:
+                            valid = ref_tok in state.issued_refresh_tokens
+                            if valid:
+                                state.token_counter += 1
+                                idx = state.token_counter
+                                new_refresh = f"oauth-refresh-secret-{idx}"
+                                state.issued_refresh_tokens.add(new_refresh)
+                            else:
+                                idx = 0
+                                new_refresh = ""
+                        if not valid:
+                            self._send(400, {"error": "invalid_grant"})
+                            return
+                        self._send(
+                            200,
+                            {
+                                "access_token": f"oauth-access-secret-{idx}",
+                                "refresh_token": new_refresh,
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                                "scope": "channels:read",
+                            },
+                        )
+                        return
+
+                    self._send(400, {"error": "unsupported_grant_type"})
+                    return
+
+                self._send(404, {"error": "not_found"})
+
+        return Handler
+
+
+class _FakeAuthProvider:
+    def __init__(
+        self,
+        *,
+        initial_token: str | None = "oauth-tok-1",
+        refreshed_token: str = "oauth-tok-2",
+        get_error: McpOAuthError | None = None,
+        refresh_error: McpOAuthError | None = None,
+    ) -> None:
+        self.initial_token = initial_token
+        self.refreshed_token = refreshed_token
+        self.get_error = get_error
+        self.refresh_error = refresh_error
+        self.get_calls: list[bool] = []
+        self.refresh_calls: list[str | None] = []
+
+    def get_access_token(self, *, require_login: bool = False) -> str | None:
+        self.get_calls.append(require_login)
+        if self.get_error is not None:
+            raise self.get_error
+        return self.initial_token
+
+    def refresh_after_unauthorized(self, failed_token: str | None) -> str:
+        self.refresh_calls.append(failed_token)
+        if self.refresh_error is not None:
+            raise self.refresh_error
+        self.initial_token = self.refreshed_token
+        return self.refreshed_token
+
+
+class McpOAuthIntegrationTests(unittest.TestCase):
+    def test_protocol_static_auth_precedence_and_sanitization(self) -> None:
+        store = InMemoryTokenStore()
+        manager = McpOAuthManager(
+            "https://mcp.example.com/mcp",
+            SlackMcpOAuthConfig(),
+            store,
+        )
+        self.assertIsInstance(manager, McpAuthProvider)
+
+        provider = _FakeAuthProvider(initial_token="oauth-unused")
+        self.assertIsInstance(provider, McpAuthProvider)
+
+        # 1. Static bearer token takes precedence; auth_provider is never called; 401 does not retry
+        mcp_state = _FakeMcpState()
+        mcp_state.expected_token = "static-secret-xyz"
+        mcp_state.echo_auth_in_error = True
+        mcp_state.history = [{"ts": "1700000100.000100", "user": "U1", "text": "Static ok"}]
+
+        with _FakeMcpServer(mcp_state) as mcp_srv:
+            backend = SlackMcpBackend(
+                mcp_srv.mcp_url,
+                allowed_channel_id="C_AMY",
+                token="static-secret-xyz",
+                auth_provider=provider,
+                require_oauth=True,
+            )
+            msgs = backend.get_channel_history("C_AMY")
+            self.assertEqual(len(msgs), 1)
+            self.assertEqual(provider.get_calls, [])
+            self.assertEqual(provider.refresh_calls, [])
+
+            # Force 401 with token echoed in server response -> redacted & no retry
+            mcp_state.expected_token = "other-expected-token"
+            with self.assertRaises(SlackBackendError) as ctx:
+                backend.get_channel_history("C_AMY")
+            self.assertNotIn("static-secret-xyz", str(ctx.exception))
+            self.assertIn("<redacted>", str(ctx.exception))
+            self.assertEqual(provider.refresh_calls, [])
+
+        # 2. Static Authorization header (case-insensitive) also suppresses auth_provider
+        mcp_state2 = _FakeMcpState()
+        mcp_state2.expected_token = "header-secret-999"
+        mcp_state2.echo_auth_in_error = True
+        mcp_state2.history = [{"ts": "1700000200.000100", "user": "U1", "text": "Header ok"}]
+
+        with _FakeMcpServer(mcp_state2) as mcp_srv2:
+            backend2 = SlackMcpBackend(
+                mcp_srv2.mcp_url,
+                allowed_channel_id="C_AMY",
+                headers={"authorization": "Bearer header-secret-999"},
+                auth_provider=provider,
+                require_oauth=True,
+            )
+            self.assertEqual(len(backend2.get_channel_history("C_AMY")), 1)
+            self.assertEqual(provider.get_calls, [])
+
+            mcp_state2.expected_token = "different-token"
+            with self.assertRaises(SlackBackendError) as ctx2:
+                backend2.get_channel_history("C_AMY")
+            self.assertNotIn("header-secret-999", str(ctx2.exception))
+            self.assertIn("<redacted>", str(ctx2.exception))
+            self.assertEqual(provider.refresh_calls, [])
+
+    def test_oauth_401_refresh_retry_once_and_error_handling(self) -> None:
+        # 1. Server expects refreshed token -> first attempt gets 401, refreshes, retries once -> OK
+        mcp_state = _FakeMcpState()
+        mcp_state.expected_token = "fresh-oauth-secret-2"
+        mcp_state.echo_auth_in_error = True
+        mcp_state.history = [{"ts": "1700000300.000100", "user": "U1", "text": "Refreshed ok"}]
+        provider = _FakeAuthProvider(
+            initial_token="stale-oauth-secret-1",
+            refreshed_token="fresh-oauth-secret-2",
+        )
+
+        with _FakeMcpServer(mcp_state) as mcp_srv:
+            backend = SlackMcpBackend(
+                mcp_srv.mcp_url,
+                allowed_channel_id="C_AMY",
+                auth_provider=provider,
+                require_oauth=True,
+            )
+            msgs = backend.get_channel_history("C_AMY")
+            self.assertEqual(len(msgs), 1)
+            self.assertEqual(provider.refresh_calls, ["stale-oauth-secret-1"])
+            self.assertTrue(all(provider.get_calls))
+            self.assertEqual(
+                mcp_state.post_auth_headers[:2],
+                ["Bearer stale-oauth-secret-1", "Bearer fresh-oauth-secret-2"],
+            )
+
+            # 2. Retry STILL fails 401 -> retries at most ONCE, redacts both old & refreshed tokens
+            mcp_state.post_auth_headers.clear()
+            mcp_state.expected_token = "server-wants-something-else"
+            fail_provider = _FakeAuthProvider(
+                initial_token="old-leak-tok-111",
+                refreshed_token="new-leak-tok-222",
+            )
+            backend_fail = SlackMcpBackend(
+                mcp_srv.mcp_url,
+                allowed_channel_id="C_AMY",
+                auth_provider=fail_provider,
+                require_oauth=True,
+            )
+            with self.assertRaises(SlackBackendError) as ctx:
+                backend_fail.get_channel_history("C_AMY")
+            self.assertEqual(fail_provider.refresh_calls, ["old-leak-tok-111"])
+            self.assertEqual(len(mcp_state.post_auth_headers), 2)
+            self.assertNotIn("old-leak-tok-111", str(ctx.exception))
+            self.assertNotIn("new-leak-tok-222", str(ctx.exception))
+            self.assertIn("<redacted>", str(ctx.exception))
+
+            # 3. Auto mode without stored grant (active_token is None) -> actionable login hint
+            none_provider = _FakeAuthProvider(initial_token=None)
+            backend_auto = SlackMcpBackend(
+                mcp_srv.mcp_url,
+                allowed_channel_id="C_AMY",
+                auth_provider=none_provider,
+                require_oauth=False,
+            )
+            with self.assertRaises(SlackBackendError) as ctx_none:
+                backend_auto.get_channel_history("C_AMY")
+            self.assertEqual(none_provider.get_calls, [False])
+            self.assertEqual(none_provider.refresh_calls, [])
+            self.assertIn(
+                "amy-inlets auth slack-amy-channel login --config <path>",
+                str(ctx_none.exception),
+            )
+
+            # 4. require_oauth=True wrapping McpOAuthError into SlackBackendError
+            err_provider = _FakeAuthProvider(
+                get_error=McpOAuthLoginRequiredError("no stored OAuth token; login required")
+            )
+            backend_req = SlackMcpBackend(
+                mcp_srv.mcp_url,
+                allowed_channel_id="C_AMY",
+                auth_provider=err_provider,
+                require_oauth=True,
+            )
+            with self.assertRaises(SlackBackendError) as ctx_req:
+                backend_req.get_channel_history("C_AMY")
+            self.assertEqual(err_provider.get_calls, [True])
+            self.assertIn("login required", str(ctx_req.exception))
+
+            # 4b. refresh_after_unauthorized raising McpOAuthError redacts active_token
+            ref_err_provider = _FakeAuthProvider(
+                initial_token="leak-during-refresh-err",
+                refresh_error=McpOAuthError("refresh rejected leak-during-refresh-err"),
+            )
+            backend_ref_err = SlackMcpBackend(
+                mcp_srv.mcp_url,
+                allowed_channel_id="C_AMY",
+                auth_provider=ref_err_provider,
+                require_oauth=True,
+            )
+            with self.assertRaises(SlackBackendError) as ctx_ref_err:
+                backend_ref_err.get_channel_history("C_AMY")
+            self.assertEqual(ref_err_provider.refresh_calls, ["leak-during-refresh-err"])
+            self.assertNotIn("leak-during-refresh-err", str(ctx_ref_err.exception))
+            self.assertIn("<redacted>", str(ctx_ref_err.exception))
+
+            # 5. Non-401 HTTPError redacts active_token without calling refresh
+            mcp_state.forced_http_status = 500
+            tok_provider = _FakeAuthProvider(initial_token="active-500-secret")
+            backend_500 = SlackMcpBackend(
+                mcp_srv.mcp_url,
+                allowed_channel_id="C_AMY",
+                auth_provider=tok_provider,
+            )
+            with self.assertRaises(SlackBackendError) as ctx_500:
+                backend_500.get_channel_history("C_AMY")
+            self.assertEqual(tok_provider.refresh_calls, [])
+            self.assertNotIn("active-500-secret", str(ctx_500.exception))
+            self.assertIn("<redacted>", str(ctx_500.exception))
+
+    def test_builders_wire_oauth_manager_and_preserve_static_and_disabled(self) -> None:
+        with self.assertRaises(ConfigError):
+            build_amy_channel_oauth_manager(
+                SlackAmyChannelConfig(backend="web_api", mcp_url="https://mcp.example.com/mcp")
+            )
+        with self.assertRaises(ConfigError):
+            build_amy_channel_oauth_manager(SlackAmyChannelConfig(backend="mcp", mcp_url=""))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "state"
+            mem_store = InMemoryTokenStore()
+            cfg_auto = SlackAmyChannelConfig(
+                enabled=True,
+                backend="mcp",
+                channel_id="C_AMY",
+                mcp_url="https://mcp.example.com/mcp",
+                mcp_headers={"X-Custom": "v1"},
+                timeout_seconds=9.5,
+                oauth=SlackMcpOAuthConfig(token_store="file"),
+            )
+            mgr = build_amy_channel_oauth_manager(
+                cfg_auto,
+                state_dir=state_dir,
+                clock=lambda: 1700000000.0,
+            )
+            self.assertEqual(mgr.profile, "slack-amy-channel")
+            self.assertEqual(mgr.timeout, 9.5)
+            self.assertEqual(mgr.headers, {"X-Custom": "v1"})
+            self.assertEqual(mgr.token_store.backend_name, "file")
+
+            backend_auto = build_amy_channel_backend(
+                cfg_auto, state_dir=state_dir, token_store=mem_store
+            )
+            assert isinstance(backend_auto, SlackMcpBackend)
+            self.assertIsNotNone(backend_auto._auth_provider)
+            self.assertFalse(backend_auto._require_oauth)
+
+            cfg_req = SlackAmyChannelConfig(
+                enabled=True,
+                backend="mcp",
+                channel_id="C_AMY",
+                mcp_url="https://mcp.example.com/mcp",
+                oauth=SlackMcpOAuthConfig(enabled=True, token_store="file"),
+            )
+            backend_req = build_amy_channel_backend(
+                cfg_req, state_dir=state_dir, token_store=mem_store
+            )
+            assert isinstance(backend_req, SlackMcpBackend)
+            self.assertIsNotNone(backend_req._auth_provider)
+            self.assertTrue(backend_req._require_oauth)
+
+            cfg_off = SlackAmyChannelConfig(
+                enabled=True,
+                backend="mcp",
+                channel_id="C_AMY",
+                mcp_url="https://mcp.example.com/mcp",
+                oauth=SlackMcpOAuthConfig(enabled=False, token_store="file"),
+            )
+            backend_off = build_amy_channel_backend(cfg_off, state_dir=state_dir)
+            assert isinstance(backend_off, SlackMcpBackend)
+            self.assertIsNone(backend_off._auth_provider)
+
+            cfg_hdr = SlackAmyChannelConfig(
+                enabled=True,
+                backend="mcp",
+                channel_id="C_AMY",
+                mcp_url="https://mcp.example.com/mcp",
+                mcp_headers={"Authorization": "Bearer static-hdr"},
+            )
+            backend_hdr = build_amy_channel_backend(cfg_hdr, state_dir=state_dir)
+            assert isinstance(backend_hdr, SlackMcpBackend)
+            self.assertIsNone(backend_hdr._auth_provider)
+
+            with patch.dict(os.environ, {"MY_MCP_TOK": "env-tok"}):
+                cfg_env = SlackAmyChannelConfig(
+                    enabled=True,
+                    backend="mcp",
+                    channel_id="C_AMY",
+                    mcp_url="https://mcp.example.com/mcp",
+                    token_env="MY_MCP_TOK",
+                )
+                backend_env = build_amy_channel_backend(cfg_env, state_dir=state_dir)
+                assert isinstance(backend_env, SlackMcpBackend)
+                self.assertIsNone(backend_env._auth_provider)
+
+            inlet = build_amy_channel_inlet(
+                InletsConfig(state_dir=state_dir, slack_amy_channel=cfg_req)
+            )
+            assert isinstance(inlet.backend, SlackMcpBackend)
+            self.assertIsInstance(inlet.backend._auth_provider, McpOAuthManager)
+            self.assertTrue(inlet.backend._require_oauth)
+
+    def test_cli_auth_parser_and_end_to_end_pkce_login_status_refresh_logout(self) -> None:
+        parser = build_parser()
+        ns1 = parser.parse_args(["auth", "slack-amy-channel", "--config", "inlets.toml"])
+        self.assertEqual(ns1.command, "auth")
+        self.assertEqual(ns1.target, "slack-amy-channel")
+        self.assertEqual(ns1.action, "login")
+
+        ns2 = parser.parse_args(["auth", "slack-amy-channel", "login", "--config", "inlets.toml"])
+        self.assertEqual(ns2.action, "login")
+
+        ns3 = parser.parse_args(
+            ["auth", "slack-amy-channel", "--config", "inlets.toml", "status", "--json"]
+        )
+        self.assertEqual(ns3.action, "status")
+        self.assertTrue(ns3.json)
+
+        ns4 = parser.parse_args(["auth", "slack-amy-channel", "logout", "--config", "inlets.toml"])
+        self.assertEqual(ns4.action, "logout")
+
+        kaban_state = FakeKabanState(boards={"personal": "inbox"})
+        oauth_state = _FakeOAuthState()
+        mcp_state = _FakeMcpState()
+        mcp_state.expected_token = "oauth-access-secret-1"
+        mcp_state.history = [
+            {"ts": "1700001000.000100", "user": "U_OWNER", "text": "OAuth drop item"}
+        ]
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            _FakeOAuthAsServer(oauth_state) as oauth_srv,
+            _FakeMcpServer(mcp_state) as mcp_srv,
+            FakeKabanServer(kaban_state) as kaban_srv,
+        ):
+            oauth_srv.mcp_url = mcp_srv.mcp_url
+            mcp_state.www_authenticate = (
+                f'Bearer resource_metadata="{oauth_srv.base_url}'
+                '/.well-known/oauth-protected-resource"'
+            )
+            base = Path(tmp)
+            state_dir = base / "state"
+            cfg_path = base / "inlets.toml"
+            cfg_path.write_text(
+                f"""
+state_dir = "{state_dir}"
+
+[kaban]
+url = "{kaban_srv.base_url}"
+actor = "agent:inlet"
+
+[slack_amy_channel]
+enabled = false
+backend = "mcp"
+channel_id = "C_AMY"
+allowed_user_ids = ["U_OWNER"]
+mcp_url = "{mcp_srv.mcp_url}"
+target_board = "personal"
+
+[slack_amy_channel.oauth]
+token_store = "file"
+""",
+                encoding="utf-8",
+            )
+
+            # 1. status before login -> exit 1, auth_mode = "none"
+            st_before = io.StringIO()
+            with redirect_stdout(st_before):
+                rc_st0 = main(
+                    ["auth", "slack-amy-channel", "--config", str(cfg_path), "status", "--json"]
+                )
+            self.assertEqual(rc_st0, 1)
+            st_data0 = json.loads(st_before.getvalue())
+            self.assertEqual(st_data0["target"], "slack-amy-channel")
+            self.assertFalse(st_data0["authenticated"])
+            self.assertFalse(st_data0["static_auth_configured"])
+            self.assertEqual(st_data0["auth_mode"], "none")
+
+            # 2. login --no-browser (even while slack_amy_channel.enabled = false!)
+            login_out = io.StringIO()
+            login_err = io.StringIO()
+
+            def _simulate_browser_callback(auth_url: str) -> None:
+                parsed = urlsplit(auth_url)
+                qs = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+                code = "auth-code-secret-42"
+                with oauth_state.lock:
+                    oauth_state.code_challenges[code] = qs["code_challenge"]
+                cb_url = f"{qs['redirect_uri']}?code={code}&state={qs['state']}"
+                with urllib.request.urlopen(cb_url, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+
+            from amy_inlets.mcp_oauth import _LoopbackCallbackServer
+
+            orig_wait = _LoopbackCallbackServer.wait_for_callback
+            captured_url: list[str] = []
+
+            def _wrapped_wait(self_cb: _LoopbackCallbackServer, timeout_s: float) -> dict[str, str]:
+                # Extract printed URL from stdout buffer and hit loopback callback in background
+                text = login_out.getvalue()
+                for line in text.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("http://") or stripped.startswith("https://"):
+                        captured_url.append(stripped)
+                self.assertEqual(len(captured_url), 1)
+                t = threading.Thread(
+                    target=_simulate_browser_callback, args=(captured_url[0],), daemon=True
+                )
+                t.start()
+                res = orig_wait(self_cb, timeout_s)
+                t.join(timeout=2.0)
+                return res
+
+            with (
+                patch.object(_LoopbackCallbackServer, "wait_for_callback", _wrapped_wait),
+                redirect_stdout(login_out),
+                redirect_stderr(login_err),
+            ):
+                rc_login = main(
+                    [
+                        "auth",
+                        "slack-amy-channel",
+                        "login",
+                        "--config",
+                        str(cfg_path),
+                        "--no-browser",
+                    ]
+                )
+            self.assertEqual(rc_login, 0, msg=login_err.getvalue())
+            out_txt = login_out.getvalue()
+            self.assertIn("Open this URL in your browser to authenticate:", out_txt)
+            self.assertIn("dcr-client-example", out_txt)
+            self.assertIn("Refresh token: stored", out_txt)
+            # Zero secret leaks in stdout/stderr
+            for secret_val in (
+                "oauth-access-secret-1",
+                "oauth-refresh-secret-1",
+                "auth-code-secret-42",
+            ):
+                self.assertNotIn(secret_val, out_txt)
+                self.assertNotIn(secret_val, login_err.getvalue())
+
+            # 3. status after login -> exit 0, JSON and text never leak tokens
+            st_after = io.StringIO()
+            with redirect_stdout(st_after):
+                rc_st1 = main(
+                    ["auth", "slack-amy-channel", "status", "--config", str(cfg_path), "--json"]
+                )
+            self.assertEqual(rc_st1, 0)
+            st_data1 = json.loads(st_after.getvalue())
+            self.assertTrue(st_data1["authenticated"])
+            self.assertEqual(st_data1["auth_mode"], "oauth")
+            self.assertTrue(st_data1["has_refresh_token"])
+            self.assertNotIn("oauth-access-secret-1", st_after.getvalue())
+            self.assertNotIn("oauth-refresh-secret-1", st_after.getvalue())
+
+            st_text = io.StringIO()
+            with redirect_stdout(st_text):
+                self.assertEqual(
+                    main(["auth", "slack-amy-channel", "status", "--config", str(cfg_path)]), 0
+                )
+            self.assertIn("Auth mode: oauth", st_text.getvalue())
+            self.assertNotIn("oauth-access-secret-1", st_text.getvalue())
+
+            # 4. Enable channel, reject token #1 -> auto 401 refresh -> dry-run & real run
+            cfg_path.write_text(
+                cfg_path.read_text(encoding="utf-8").replace("enabled = false", "enabled = true"),
+                encoding="utf-8",
+            )
+            mcp_state.expected_token = "oauth-access-secret-2"
+            # Dry-run: zero writes
+            self.assertEqual(
+                main(["amy-channel", "--config", str(cfg_path), "--once", "--dry-run"]), 0
+            )
+            self.assertEqual(kaban_state.cards["personal"], {})
+            self.assertFalse((state_dir / "dedup.db").exists())
+
+            # Real run: uses refreshed token #2, respects channel write lock
+            self.assertEqual(main(["amy-channel", "--config", str(cfg_path), "--once"]), 0)
+            self.assertEqual(len(kaban_state.cards["personal"]), 1)
+            self.assertEqual(len(mcp_state.added_reactions), 1)
+            self.assertEqual(len(mcp_state.posted_replies), 1)
+
+            # 5. logout removes stored credentials, second logout reports none
+            lo1 = io.StringIO()
+            with redirect_stdout(lo1):
+                self.assertEqual(
+                    main(["auth", "slack-amy-channel", "logout", "--config", str(cfg_path)]), 0
+                )
+            self.assertIn("Removed saved OAuth credentials for", lo1.getvalue())
+
+            lo2 = io.StringIO()
+            with redirect_stdout(lo2):
+                self.assertEqual(
+                    main(["auth", "slack-amy-channel", "logout", "--config", str(cfg_path)]), 0
+                )
+            self.assertIn("No saved OAuth credentials found for", lo2.getvalue())
+
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(
+                    main(["auth", "slack-amy-channel", "status", "--config", str(cfg_path)]), 1
+                )
+
+            # 6. Default action (`auth slack-amy-channel --config <path>`) + browser False fallback
+            default_out = io.StringIO()
+            default_err = io.StringIO()
+            captured_url.clear()
+
+            def _wrapped_wait_default(
+                self_cb: _LoopbackCallbackServer, timeout_s: float
+            ) -> dict[str, str]:
+                text = default_out.getvalue()
+                for line in text.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("http://") or stripped.startswith("https://"):
+                        captured_url.append(stripped)
+                self.assertEqual(len(captured_url), 1)
+                t = threading.Thread(
+                    target=_simulate_browser_callback, args=(captured_url[0],), daemon=True
+                )
+                t.start()
+                res = orig_wait(self_cb, timeout_s)
+                t.join(timeout=2.0)
+                return res
+
+            with (
+                patch.object(_LoopbackCallbackServer, "wait_for_callback", _wrapped_wait_default),
+                patch("webbrowser.open", return_value=False) as mock_browser,
+                redirect_stdout(default_out),
+                redirect_stderr(default_err),
+            ):
+                rc_default = main(["auth", "slack-amy-channel", "--config", str(cfg_path)])
+            self.assertEqual(rc_default, 0, msg=default_err.getvalue())
+            mock_browser.assert_called_once()
+            self.assertIn(
+                "Open this URL in your browser to authenticate:",
+                default_out.getvalue(),
+            )
+
+    def test_cli_auth_error_cases_and_static_auth_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            state_dir = base / "state"
+
+            # 1. oauth.enabled = false -> login returns 2
+            disabled_cfg = base / "disabled.toml"
+            disabled_cfg.write_text(
+                f"""
+state_dir = "{state_dir}"
+
+[slack_amy_channel]
+enabled = false
+backend = "mcp"
+mcp_url = "https://mcp.example.com/mcp"
+
+[slack_amy_channel.oauth]
+enabled = false
+token_store = "file"
+""",
+                encoding="utf-8",
+            )
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = main(["auth", "slack-amy-channel", "login", "--config", str(disabled_cfg)])
+            self.assertEqual(rc, 2)
+            self.assertIn("oauth.enabled is false", err.getvalue())
+
+            # 2. web_api backend -> auth returns 2
+            web_cfg = base / "web.toml"
+            web_cfg.write_text(
+                f"""
+state_dir = "{state_dir}"
+
+[slack_amy_channel]
+enabled = false
+backend = "web_api"
+""",
+                encoding="utf-8",
+            )
+            err_w = io.StringIO()
+            with redirect_stderr(err_w):
+                self.assertEqual(
+                    main(["auth", "slack-amy-channel", "status", "--config", str(web_cfg)]), 2
+                )
+            self.assertIn("backend must be 'mcp'", err_w.getvalue())
+
+            # 3. static auth header -> status reports static_header & exit 0; login warns on stderr
+            hdr_cfg = base / "hdr.toml"
+            hdr_cfg.write_text(
+                f"""
+state_dir = "{state_dir}"
+
+[slack_amy_channel]
+enabled = false
+backend = "mcp"
+mcp_url = "https://mcp.example.com/mcp"
+mcp_headers = {{ Authorization = "Bearer static-hdr-tok" }}
+
+[slack_amy_channel.oauth]
+token_store = "file"
+""",
+                encoding="utf-8",
+            )
+            st_out = io.StringIO()
+            with redirect_stdout(st_out):
+                rc_hdr = main(
+                    ["auth", "slack-amy-channel", "status", "--config", str(hdr_cfg), "--json"]
+                )
+            self.assertEqual(rc_hdr, 0)
+            hdr_data = json.loads(st_out.getvalue())
+            self.assertEqual(hdr_data["auth_mode"], "static_header")
+            self.assertTrue(hdr_data["static_auth_configured"])
+            self.assertNotIn("static-hdr-tok", st_out.getvalue())
+
+            # 3b. static token_env -> status reports static_token & exit 0
+            tok_cfg = base / "tok.toml"
+            tok_cfg.write_text(
+                f"""
+state_dir = "{state_dir}"
+
+[slack_amy_channel]
+enabled = false
+backend = "mcp"
+mcp_url = "https://mcp.example.com/mcp"
+token_env = "STATIC_MCP_TOK"
+
+[slack_amy_channel.oauth]
+token_store = "file"
+""",
+                encoding="utf-8",
+            )
+            tok_out = io.StringIO()
+            with redirect_stdout(tok_out):
+                rc_tok = main(
+                    ["auth", "slack-amy-channel", "status", "--config", str(tok_cfg), "--json"]
+                )
+            self.assertEqual(rc_tok, 0)
+            tok_data = json.loads(tok_out.getvalue())
+            self.assertEqual(tok_data["auth_mode"], "static_token")
+            self.assertTrue(tok_data["static_auth_configured"])
+
+            err_login = io.StringIO()
+            with (
+                patch.object(McpOAuthManager, "login", side_effect=McpOAuthError("boom")),
+                redirect_stderr(err_login),
+            ):
+                rc_fail = main(
+                    ["auth", "slack-amy-channel", "login", "--config", str(hdr_cfg), "--no-browser"]
+                )
+            self.assertEqual(rc_fail, 1)
+            self.assertIn("takes precedence", err_login.getvalue())
+            self.assertIn("OAuth login failed: boom", err_login.getvalue())
+
+            # 4. _cmd_amy_channel and _cmd_run catch McpOAuthError cleanly during init
+            run_cfg = base / "run.toml"
+            run_cfg.write_text(
+                f"""
+state_dir = "{state_dir}"
+
+[slack_amy_channel]
+enabled = true
+backend = "mcp"
+channel_id = "C_AMY"
+mcp_url = "https://mcp.example.com/mcp"
+
+[slack_amy_channel.oauth]
+enabled = true
+token_store = "file"
+""",
+                encoding="utf-8",
+            )
+            err_ch = io.StringIO()
+            with (
+                patch(
+                    "amy_inlets.cli.build_amy_channel_inlet",
+                    side_effect=McpOAuthError("store init failed"),
+                ),
+                redirect_stderr(err_ch),
+            ):
+                rc_ch = main(["amy-channel", "--config", str(run_cfg), "--once"])
+            self.assertEqual(rc_ch, 1)
+            self.assertIn("OAuth error: store init failed", err_ch.getvalue())
+
+            err_run = io.StringIO()
+            with (
+                patch(
+                    "amy_inlets.cli.InletDaemon",
+                    side_effect=McpOAuthError("daemon oauth init failed"),
+                ),
+                redirect_stderr(err_run),
+            ):
+                rc_run = main(["run", "--config", str(run_cfg), "--once"])
+            self.assertEqual(rc_run, 1)
+            self.assertIn("OAuth error: daemon oauth init failed", err_run.getvalue())
 
 
 if __name__ == "__main__":
