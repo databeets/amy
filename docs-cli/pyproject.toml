@@ -1,6 +1,6 @@
 [project]
 name = "amy-docs"
-version = "0.3.1"
+version = "0.4.0"
 description = "Zero-dependency deterministic document review and writing package CLI for Amy + Kaban."
 readme = "README.md"
 requires-python = ">=3.12"
