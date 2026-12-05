@@ -200,6 +200,10 @@ class SlackMcpToolsConfig:
     emoji_arg: str = "name"
     reply_thread_ts_arg: str = "thread_ts"
     reply_text_arg: str = "text"
+    cursor_arg: str = "cursor"
+    latest_arg: str = "latest"
+    response_format_arg: str = "response_format"
+    response_format: str = ""
 
 
 @dataclass(frozen=True)
@@ -222,9 +226,9 @@ class SlackAmyChannelConfig:
     mcp: SlackMcpToolsConfig = field(default_factory=SlackMcpToolsConfig)
     oauth: SlackMcpOAuthConfig = field(default_factory=SlackMcpOAuthConfig)
     timeout_seconds: float = 15.0
-    target_board: str = "personal"
+    target_board: str = "amy"
     card_type: str = "note"
-    default_lane: str = "backlog"
+    default_lane: str = "inbox"
     urgent_lane: str = "up-next"
     urgent_keywords: tuple[str, ...] = DEFAULT_AMY_URGENT_KEYWORDS
     source_link_mode: str = "original"
@@ -234,12 +238,20 @@ class SlackAmyChannelConfig:
     completed_emoji: str = "white_check_mark"
     discarded_emoji: str = "wastebasket"
     react_on_create: bool = True
-    reply_in_thread: bool = True
-    sync_status_reactions: bool = True
+    reply_in_thread: bool = False
+    sync_status_reactions: bool = False
     replace_processed_emoji: bool = False
     reply_on_status_change: bool = False
     completed_lanes: tuple[str, ...] = ("done", "archive")
     discarded_lanes: tuple[str, ...] = ("discarded", "wont-do")
+    capture_emoji: str | None = None
+    max_pages: int = 20
+    watermark_overlap_seconds: int = 300
+
+    @property
+    def effective_capture_emoji(self) -> str:
+        """Return normalized reaction emoji name used to mark captured #amy messages."""
+        return (self.capture_emoji or self.processed_emoji).strip(": ")
 
 
 @dataclass(frozen=True)
@@ -575,6 +587,10 @@ def validate_config(config: InletsConfig) -> list[str]:
         errors.append("slack_amy_channel.lookback_hours: must be >= 0")
     if ac.history_limit < 1:
         errors.append("slack_amy_channel.history_limit: must be >= 1")
+    if isinstance(ac.max_pages, bool) or ac.max_pages < 1:
+        errors.append("slack_amy_channel.max_pages: must be >= 1")
+    if isinstance(ac.watermark_overlap_seconds, bool) or ac.watermark_overlap_seconds < 0:
+        errors.append("slack_amy_channel.watermark_overlap_seconds: must be >= 0")
     if ac.timeout_seconds <= 0:
         errors.append("slack_amy_channel.timeout_seconds: must be > 0")
     if not _check_http_url(ac.api_base_url):
@@ -609,11 +625,19 @@ def validate_config(config: InletsConfig) -> list[str]:
     disc_e = ac.discarded_emoji.strip(": ")
     if not proc_e:
         errors.append("slack_amy_channel.processed_emoji: must not be empty")
+    if ac.capture_emoji is not None and not ac.capture_emoji.strip(": "):
+        errors.append("slack_amy_channel.capture_emoji: must not be empty when set")
     if not comp_e:
         errors.append("slack_amy_channel.completed_emoji: must not be empty")
     if not disc_e:
         errors.append("slack_amy_channel.discarded_emoji: must not be empty")
-    if proc_e and comp_e and disc_e and len({proc_e, comp_e, disc_e}) < 3:
+    if (
+        ac.sync_status_reactions
+        and proc_e
+        and comp_e
+        and disc_e
+        and len({proc_e, comp_e, disc_e}) < 3
+    ):
         errors.append(
             "slack_amy_channel: processed_emoji, completed_emoji, and discarded_emoji "
             "must be distinct"
@@ -626,7 +650,10 @@ def validate_config(config: InletsConfig) -> list[str]:
         "reply_tool",
         "channel_arg",
         "oldest_arg",
+        "latest_arg",
         "limit_arg",
+        "cursor_arg",
+        "response_format_arg",
         "permalink_ts_arg",
         "replies_ts_arg",
         "reaction_ts_arg",
@@ -1104,7 +1131,11 @@ def _parse_slack_mcp_tools(raw: Any) -> SlackMcpToolsConfig:
             "reply_tool",
             "channel_arg",
             "oldest_arg",
+            "latest_arg",
             "limit_arg",
+            "cursor_arg",
+            "response_format_arg",
+            "response_format",
             "permalink_ts_arg",
             "replies_ts_arg",
             "reaction_ts_arg",
@@ -1176,6 +1207,26 @@ def _parse_slack_mcp_tools(raw: Any) -> SlackMcpToolsConfig:
             sec.get("reply_text_arg"),
             "slack_amy_channel.mcp.reply_text_arg",
             defaults.reply_text_arg,
+        ).strip(),
+        cursor_arg=_str_val(
+            sec.get("cursor_arg"),
+            "slack_amy_channel.mcp.cursor_arg",
+            defaults.cursor_arg,
+        ).strip(),
+        latest_arg=_str_val(
+            sec.get("latest_arg"),
+            "slack_amy_channel.mcp.latest_arg",
+            defaults.latest_arg,
+        ).strip(),
+        response_format_arg=_str_val(
+            sec.get("response_format_arg"),
+            "slack_amy_channel.mcp.response_format_arg",
+            defaults.response_format_arg,
+        ).strip(),
+        response_format=_str_val(
+            sec.get("response_format"),
+            "slack_amy_channel.mcp.response_format",
+            defaults.response_format,
         ).strip(),
     )
 
@@ -1314,6 +1365,9 @@ def _parse_slack_amy_channel(
             "reply_on_status_change",
             "completed_lanes",
             "discarded_lanes",
+            "capture_emoji",
+            "max_pages",
+            "watermark_overlap_seconds",
         }
     )
     _check_known_keys(sec, allowed, "slack_amy_channel")
@@ -1336,6 +1390,8 @@ def _parse_slack_amy_channel(
     workspace_domain = ws_raw.strip() if ws_raw else None
     if workspace_domain == "":
         workspace_domain = None
+    cap_raw = _str_or_none(sec.get("capture_emoji"), "slack_amy_channel.capture_emoji")
+    capture_emoji = cap_raw.strip(": ") if cap_raw is not None else None
 
     return SlackAmyChannelConfig(
         enabled=_bool_val(sec.get("enabled"), "slack_amy_channel.enabled", defaults.enabled),
@@ -1451,6 +1507,17 @@ def _parse_slack_amy_channel(
             sec.get("discarded_lanes"),
             "slack_amy_channel.discarded_lanes",
             defaults.discarded_lanes,
+        ),
+        capture_emoji=capture_emoji,
+        max_pages=_int_val(
+            sec.get("max_pages"),
+            "slack_amy_channel.max_pages",
+            defaults.max_pages,
+        ),
+        watermark_overlap_seconds=_int_val(
+            sec.get("watermark_overlap_seconds"),
+            "slack_amy_channel.watermark_overlap_seconds",
+            defaults.watermark_overlap_seconds,
         ),
     )
 

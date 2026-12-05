@@ -10,7 +10,7 @@
    - Existing inlets hold their own read-only credentials (`token_env` / `token_cmd`); `kaban-dispatcher` never holds inlet tokens.
    - Plaintext tokens/passwords in config files are rejected at load time.
    - `SlackApiClient` enforces an explicit read-only method allowlist (`chat.postMessage` is structurally forbidden) for `slack` and `slack_realtime`.
-   - Opt-in `slack_amy_channel` (`#amy` drop-channel inlet) enforces a hard single-channel write lock (`channel_id == allowed_channel_id`, raising `PermissionError` otherwise) and gates every reaction/reply flag explicitly (`react_on_create`, `reply_in_thread`, `sync_status_reactions`).
+   - Opt-in `slack_amy_channel` (`#amy` capture-queue inlet) enforces a hard single-channel write lock (`channel_id == allowed_channel_id`, raising `PermissionError` otherwise) and narrows Slack writes strictly to adding the capture acknowledgement reaction (`react_on_create`, `capture_emoji`) — no thread replies, no reaction removals, and no completion sync.
    - IMAP opens mailboxes with `readonly=True` and fetches `(BODY.PEEK[])` so messages are never marked read.
    - Calendar reads `.ics` feeds or local ICS files with zero write access.
 4. **Two-layer idempotent deduplication**:
@@ -25,7 +25,7 @@
 | --- | --- | --- | --- |
 | `scheduler` | Declarative TOML rules (`daily`, `weekly`, `monthly`, `interval_minutes`) | `amy` (`inbox`), `incidents` (`active`) (configurable) | `recur:<rule_id>:<YYYY-MM-DD\|YYYY-Www\|YYYY-MM>` |
 | `slack` | Read-only Web API (`stars.list`, DMs, mentions, opt-in channels) + Socket Mode normalizer | `amy` (`inbox`), `reviews` (`inbox`), `incidents` (`active`) | `slack:<channel_id>:<ts>` |
-| `amy_channel` | Channel-locked private `#amy` drop-channel (`web_api` or `mcp` Streamable HTTP) + emoji/thread feedback & completion/discard sync | `personal` (`backlog` / `up-next`, `type = "note"`) | `slack-amy:<channel_id>:<ts>` |
+| `amy_channel` | Channel-locked private `#amy` capture queue (`web_api` or `mcp` Streamable HTTP) with durable-capture-first emoji ack | `amy` (`inbox`, `type = "note"`) | `slack-amy:<channel_id>:<ts>` |
 | `slack_realtime` | Real-time self-reaction & VIP DM/mention action stream (`slack-watch`) + thread/doc snapshot (`slack-snapshot`) | `amy://capture`, `personal` (`inbox`, `type = "duty:parked"`), `amy://notify` | `slack-action:<action>:<channel_id>:<ts>` / `slack-park:<channel_id>:<ts>` |
 | `github` | REST API (or `gh api`) for review requests + schema/interface file radar | `reviews` (`inbox`, `type = "duty:pr-review"`) | `gh-pr:<owner>/<repo>#<number>` *(or `:<head_sha>` with `dedup_per_sha = true`)* |
 | `calendar` | Read-only ICS URLs or local `.ics` files (RFC 5545 parser) | `amy` (`inbox`, with `due_date`) | `cal:<uid>:<YYYY-MM-DD>` |
@@ -64,10 +64,11 @@ Or install as an editable CLI tool (`uv tool install --editable ./inlets` or `pi
   - `--dry-run`: Poll read-only and log exact cards that would be created without mutating Kaban or writing `dedup.db`.
   - `--inlet <name>`: Restrict execution to one or more inlets (`scheduler`, `slack`, `amy_channel`, `github`, `calendar`, `email`).
 - `amy-inlets status --config <path> [--json]`: Inspect `dedup.db` card counts by board/inlet and the latest run status per inlet.
-- `amy-inlets amy-channel --config <path> [--once] [--dry-run]`: Run the private `#amy` drop-channel inlet (Web API or Streamable HTTP MCP backend with `[slack_amy_channel.mcp]` tool mapping):
-  - Parses forwarded Slack messages, pasted permalinks, and plain notes; detects explicit urgency keywords in the owner's comment (`up-next` + `urgency=3` vs `backlog` + `urgency=1`).
-  - Optionally adds `processed_emoji` and replies in-thread with card ID and clickable Kaban URL, strictly locked to `channel_id`.
-  - Syncs Kaban completion (`done` / `archive` -> `completed_emoji`) and discard/delete (`discarded` / `wont-do` / 404 -> `discarded_emoji`) back to `#amy`.
+- `amy-inlets amy-channel --config <path> [--once] [--dry-run]`: Run the private `#amy` capture-queue inlet (Web API or Streamable HTTP MCP backend with `[slack_amy_channel.mcp]` tool mapping):
+  - **Verbatim capture queue**: Captures every eligible `#amy` message into `target_board` / `default_lane` (default `amy` / `inbox`, `card_type = "note"`) with a `## Slack Source Envelope` (`channel_id`, `message_ts`, `author_id`, optional `author_name`/`thread_ts`/`permalink`) and verbatim `## Message Snapshot` (text, attachments, files, and blocks). No urgency/task inference is performed in the inlet; a downstream Amy skill handles triage, task creation, and completion reactions.
+  - **MCP payload parsing & strict errors**: Supports standard JSON message arrays/objects as well as formatted-text `messages` strings (for example `=== Message from ... ===` blocks controlled via `response_format_arg` / `response_format`). Raises `SlackBackendError` on unparseable or malformed MCP payloads instead of silently returning empty results.
+  - **Pagination & watermark overlap**: Paginates up to `max_pages` (default `20`) using `cursor_arg` or `latest_arg` fallback, and persists a contiguous high-watermark per channel with `watermark_overlap_seconds` (default `300`) lookback overlap on subsequent polls.
+  - **Durable-capture-first ack & narrow writes**: Persists the Kaban card and `dedup.db` capture-ack state before adding `capture_emoji` (default `inbox_tray`). If adding the reaction fails, the ack remains pending in `dedup.db` and retries automatically on the next poll without creating duplicate cards. All Slack writes are strictly locked to `channel_id` and narrowed to adding the capture reaction only (no thread replies, no reaction removals, and no completion sync).
 - `amy-inlets auth slack-amy-channel [login|status|logout] --config <path> [--no-browser] [--timeout <sec>] [--json]`: Manage OAuth 2.1 + PKCE credentials for `[slack_amy_channel]` (`backend = "mcp"`).
 - `amy-inlets slack-watch --config <path> [--once] [--dry-run] [--replay <jsonl>]`: Poll read-only Slack user reactions (`reactions.list`) and VIP DMs (`conversations.list` / `conversations.history`) or replay a recorded `slack-actions.jsonl` stream deterministically:
   - Self reaction matching `capture_emoji` (default `zap`) -> opens `amy://capture?link=...&channel=...&ts=...&preview=...`.

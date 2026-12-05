@@ -1,4 +1,4 @@
-"""Tests for #amy drop-channel inlet, pluggable Slack backends, feedback, and status sync."""
+"""Tests for #amy capture-queue inlet, pluggable Slack backends, and MCP OAuth."""
 
 from __future__ import annotations
 
@@ -7,11 +7,14 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import tempfile
 import threading
 import unittest
 import urllib.request
+from collections.abc import Callable
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -37,10 +40,8 @@ from amy_inlets.inlets.amy_channel import (
     build_amy_channel_backend,
     build_amy_channel_inlet,
     build_amy_channel_oauth_manager,
-    build_kaban_card_url,
-    parse_amy_channel_message,
 )
-from amy_inlets.kaban_client import KabanClient, KabanNotFoundError
+from amy_inlets.kaban_client import KabanClient
 from amy_inlets.mcp_oauth import (
     InMemoryTokenStore,
     McpOAuthError,
@@ -54,6 +55,36 @@ from amy_inlets.slack_backends import (
     SlackWebApiBackend,
 )
 from tests.fake_kaban import FakeKabanServer, FakeKabanState
+
+
+def _real_mcp_read_channel_result(
+    messages_text: str,
+    pagination_info: str = "There are no more messages available.\n",
+) -> dict[str, Any]:
+    return {
+        "content": [
+            {
+                "type": "text",
+                "text": json.dumps(
+                    {
+                        "messages": messages_text,
+                        "pagination_info": pagination_info,
+                    }
+                ),
+            }
+        ]
+    }
+
+
+def _real_slack_read_channel_tools() -> SlackMcpToolsConfig:
+    return SlackMcpToolsConfig(
+        history_tool="slack_slack_read_channel",
+        add_reaction_tool="slack_slack_add_reaction",
+        channel_arg="channel_id",
+        reaction_ts_arg="message_ts",
+        emoji_arg="emoji",
+        permalink_tool="",
+    )
 
 
 class _FakeSlackWebState:
@@ -71,6 +102,7 @@ class _FakeSlackWebState:
         self.calls: list[tuple[str, str, dict[str, Any]]] = []
         self.fail_writes = False
         self.expected_token = "xoxb-amy-test"
+        self.history_handler: Callable[[dict[str, str]], dict[str, Any]] | None = None
 
 
 class _FakeSlackWebServer:
@@ -119,6 +151,9 @@ class _FakeSlackWebServer:
                 with state.lock:
                     state.calls.append(("GET", method, params))
                     if method == "conversations.history":
+                        if state.history_handler is not None:
+                            self._send(200, state.history_handler(params))
+                            return
                         self._send(200, {"ok": True, "messages": list(state.history)})
                         return
                     if method == "chat.getPermalink":
@@ -214,6 +249,7 @@ class _FakeMcpState:
         self.removed_reactions: list[tuple[str, str, str]] = []
         self.posted_replies: list[tuple[str, str, str]] = []
         self.tools = SlackMcpToolsConfig()
+        self.history_responder: Callable[[dict[str, Any]], dict[str, Any]] | None = None
 
 
 class _FakeMcpServer:
@@ -393,7 +429,13 @@ class _FakeMcpServer:
                         }
 
                     if tool_name == tcfg.history_tool:
-                        if state.response_mode == "plaintext":
+                        if state.history_responder is not None:
+                            res = {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": state.history_responder(args),
+                            }
+                        elif state.response_mode == "plaintext":
                             lines = [
                                 f"[{m['ts']}] {m.get('user', 'U1')}: {m.get('text', '')}"
                                 for m in state.history
@@ -524,211 +566,321 @@ class _FakeMcpServer:
 
 
 class AmyChannelTests(unittest.TestCase):
-    def test_parse_forwarded_pasted_plain_and_urgency_rules(self) -> None:
-        # 1. Forwarded message with urgent owner comment -> urgency=3
-        fwd_msg = {
-            "ts": "1700000001.000100",
-            "user": "U_OWNER",
-            "text": "Urgent: please follow up on <https://docs.google.com/document/d/1|API Spec>.",
-            "attachments": [
-                {
-                    "from_url": "https://acme.slack.com/archives/C_ENG/p1700000000000050",
-                    "author_name": "Alice Cooper",
-                    "channel_name": "engineering",
-                    "ts": "1700000000.000050",
-                    "text": "Breaking change in webhook payload for &lt;v2&gt;.",
-                }
-            ],
-        }
-        parsed = parse_amy_channel_message(fwd_msg)
-        self.assertTrue(parsed.is_urgent)
-        self.assertEqual(parsed.urgency, 3)
-        self.assertEqual(parsed.matched_urgent_keyword, "urgent")
-        self.assertEqual(parsed.title, "Urgent: please follow up on API Spec.")
-        self.assertEqual(
-            parsed.primary_original_url,
-            "https://acme.slack.com/archives/C_ENG/p1700000000000050",
+    def test_real_mcp_read_channel_fixture_capture_thread_ts_empty_and_no_urgency(self) -> None:
+        tools = _real_slack_read_channel_tools()
+        kaban_state = FakeKabanState()
+        mcp_state = _FakeMcpState()
+        mcp_state.tools = tools
+
+        real_msg_text = (
+            "Channel: amy (C_AMY)\n\n"
+            "=== Message from Alice <alice@example.com> (U_OWNER) "
+            "at 2026-12-05 10:00:00 UTC === \n"
+            "Message TS: 1700001000.000100\n"
+            "> Redacted message text\n"
+            "> Redacted forwarded content or links\n"
         )
-        self.assertEqual(len(parsed.forwarded_messages), 1)
-        self.assertEqual(parsed.forwarded_messages[0].author, "Alice Cooper")
-        self.assertEqual(parsed.forwarded_messages[0].channel_name, "engineering")
-        self.assertIn("<v2>", parsed.forwarded_messages[0].text)
+        mcp_state.history_responder = lambda _args: _real_mcp_read_channel_result(real_msg_text)
 
-        # 2. Urgent keyword ONLY inside forwarded text must NOT escalate priority
-        fwd_urgent_sender = {
-            "ts": "1700000002.000100",
-            "user": "U_OWNER",
-            "text": "Read later",
-            "attachments": [
-                {
-                    "from_url": "https://acme.slack.com/archives/C_SALES/p1700000000000060",
-                    "author_name": "Bob",
-                    "channel_name": "sales",
-                    "ts": "1700000000.000060",
-                    "text": "URGENT P0 ASAP immediate attention!",
-                }
-            ],
-        }
-        parsed_non_urgent = parse_amy_channel_message(fwd_urgent_sender)
-        self.assertFalse(parsed_non_urgent.is_urgent)
-        self.assertEqual(parsed_non_urgent.urgency, 1)
-        self.assertEqual(parsed_non_urgent.title, "Read later")
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            _FakeMcpServer(mcp_state) as mcp_srv,
+            FakeKabanServer(kaban_state) as kaban_srv,
+        ):
+            cfg = SlackAmyChannelConfig(
+                enabled=True,
+                backend="mcp",
+                channel_id="C_AMY",
+                mcp_url=mcp_srv.mcp_url,
+                mcp=tools,
+            )
+            backend = SlackMcpBackend(
+                mcp_srv.mcp_url,
+                allowed_channel_id="C_AMY",
+                tools=tools,
+            )
+            kaban_client = KabanClient(kaban_srv.base_url, actor="agent:inlet")
 
-        # 3. Forwarded message with empty owner comment falls back to forwarded text
-        fwd_no_comment = {
-            "ts": "1700000003.000100",
-            "user": "U_OWNER",
-            "text": "",
-            "attachments": [
-                {
-                    "original_url": "https://acme.slack.com/archives/C_OPS/p1700000000000070",
-                    "author_subname": "Carol",
-                    "text": "Rotate staging TLS certificate before Friday",
-                }
-            ],
-        }
-        parsed_no_comment = parse_amy_channel_message(fwd_no_comment)
-        self.assertFalse(parsed_no_comment.is_urgent)
-        self.assertEqual(parsed_no_comment.title, "Rotate staging TLS certificate before Friday")
-        self.assertEqual(
-            parsed_no_comment.primary_original_url,
-            "https://acme.slack.com/archives/C_OPS/p1700000000000070",
+            with DedupStore(Path(tmp) / "dedup.db") as store:
+                inlet = AmyChannelInlet(
+                    cfg, backend=backend, kaban_client=kaban_client, store=store
+                )
+                stats = inlet.run_once()
+                self.assertTrue(stats.ok)
+                self.assertEqual(stats.items_seen, 1)
+                self.assertEqual(stats.cards_created, 1)
+
+                amy_cards = list(kaban_state.cards["amy"].values())
+                self.assertEqual(len(amy_cards), 1)
+                card = amy_cards[0]
+                self.assertEqual(card["board"], "amy")
+                self.assertEqual(card["lane"], "inbox")
+                self.assertEqual(card["type"], "note")
+                self.assertEqual(card["external_ref"], "slack-amy:C_AMY:1700001000.000100")
+                self.assertIsNone(card["urgency"])
+                self.assertEqual(card["title"], "Redacted message text")
+                self.assertIn("## Slack Source Envelope", card["body"])
+                self.assertIn("- **channel_id**: `C_AMY`", card["body"])
+                self.assertIn("- **message_ts**: `1700001000.000100`", card["body"])
+                self.assertIn("- **author_id**: `U_OWNER`", card["body"])
+                self.assertIn("- **permalink**: https://slack.com/archives/C_AMY/", card["body"])
+                self.assertIn("## Message Snapshot", card["body"])
+                self.assertIn("Redacted message text", card["body"])
+                self.assertIn("Redacted forwarded content or links", card["body"])
+                self.assertNotIn("alice@example.com", card["body"])
+                self.assertNotIn("alice@example.com", card["title"])
+
+                self.assertEqual(
+                    mcp_state.added_reactions,
+                    [("C_AMY", "1700001000.000100", "inbox_tray")],
+                )
+                self.assertEqual(mcp_state.posted_replies, [])
+                read_calls = [
+                    (name, args)
+                    for name, args, _ in mcp_state.tool_calls
+                    if name == "slack_slack_read_channel"
+                ]
+                self.assertEqual(len(read_calls), 1)
+                self.assertEqual(read_calls[0][1]["channel_id"], "C_AMY")
+                ack_calls = [
+                    (name, args)
+                    for name, args, _ in mcp_state.tool_calls
+                    if name == "slack_slack_add_reaction"
+                ]
+                self.assertEqual(
+                    ack_calls,
+                    [
+                        (
+                            "slack_slack_add_reaction",
+                            {
+                                "channel_id": "C_AMY",
+                                "message_ts": "1700001000.000100",
+                                "emoji": "inbox_tray",
+                            },
+                        )
+                    ],
+                )
+
+                # Thread TS preservation, empty message capture, and zero urgency escalation
+                mixed_text = (
+                    "Channel: amy (C_AMY)\n\n"
+                    "=== Thread Reply from Alice <alice@example.com> (U_OWNER) "
+                    "at 2026-12-05 10:05:00 UTC ===\n"
+                    "Message TS: 1700001005.000100\n"
+                    "Thread TS: 1700000900.000050\n"
+                    "> Thread follow-up capture\n\n"
+                    "=== Message from Alice <alice@example.com> (U_OWNER) "
+                    "at 2026-12-05 10:06:00 UTC ===\n"
+                    "Message TS: 1700001006.000100\n\n"
+                    "=== Message from Alice <alice@example.com> (U_OWNER) "
+                    "at 2026-12-05 10:07:00 UTC ===\n"
+                    "Message TS: 1700001007.000100\n"
+                    "> URGENT P0\n"
+                )
+                mcp_state.history_responder = lambda _args: _real_mcp_read_channel_result(
+                    mixed_text
+                )
+                cfg_with_legacy_urgent = SlackAmyChannelConfig(
+                    enabled=True,
+                    backend="mcp",
+                    channel_id="C_AMY",
+                    mcp_url=mcp_srv.mcp_url,
+                    mcp=tools,
+                    urgent_lane="up-next",
+                    urgent_keywords=("urgent", "p0"),
+                )
+                inlet_mixed = AmyChannelInlet(
+                    cfg_with_legacy_urgent,
+                    backend=backend,
+                    kaban_client=kaban_client,
+                    store=store,
+                )
+                stats_mixed = inlet_mixed.run_once()
+                self.assertTrue(stats_mixed.ok)
+                self.assertEqual(stats_mixed.items_seen, 3)
+                self.assertEqual(stats_mixed.cards_created, 3)
+
+                by_ref = {c["external_ref"]: c for c in kaban_state.cards["amy"].values()}
+                thread_card = by_ref["slack-amy:C_AMY:1700001005.000100"]
+                self.assertEqual(thread_card["lane"], "inbox")
+                self.assertIsNone(thread_card["urgency"])
+                self.assertIn("- **thread_ts**: `1700000900.000050`", thread_card["body"])
+                self.assertIn(
+                    "- **permalink**: https://slack.com/archives/C_AMY/p1700001005000100",
+                    thread_card["body"],
+                )
+                self.assertNotIn("alice@example.com", thread_card["body"])
+
+                empty_card = by_ref["slack-amy:C_AMY:1700001006.000100"]
+                self.assertEqual(empty_card["lane"], "inbox")
+                self.assertIsNone(empty_card["urgency"])
+                self.assertEqual(empty_card["title"], "Slack capture (C_AMY 1700001006.000100)")
+                self.assertIn("_(empty message)_", empty_card["body"])
+
+                urgent_card = by_ref["slack-amy:C_AMY:1700001007.000100"]
+                self.assertEqual(urgent_card["title"], "URGENT P0")
+                self.assertEqual(urgent_card["lane"], "inbox")
+                self.assertIsNone(urgent_card["urgency"])
+
+    def test_snapshot_attachments_files_blocks_and_source_filtering(self) -> None:
+        mcp_state = _FakeMcpState()
+        mcp_state.permalinks[("C_AMY", "1700001010.000100")] = (
+            "https://acme.slack.com/archives/C_AMY/p1700001010000100"
         )
-
-        # 4. Pasted Slack permalink directly in text (no attachments)
-        pasted = {
-            "ts": "1700000004.000100",
-            "user": "U_OWNER",
-            "text": (
-                "P0 check <https://acme.slack.com/archives/C_INC/p1700000000000080"
-                "?thread_ts=1700000000.000010>"
-            ),
-        }
-        parsed_pasted = parse_amy_channel_message(pasted)
-        self.assertTrue(parsed_pasted.is_urgent)
-        self.assertEqual(parsed_pasted.urgency, 3)
-        self.assertEqual(parsed_pasted.title, "P0 check")
-        self.assertIsNotNone(parsed_pasted.primary_original_permalink)
-        assert parsed_pasted.primary_original_permalink is not None
-        self.assertEqual(parsed_pasted.primary_original_permalink.channel_id, "C_INC")
-        self.assertEqual(
-            parsed_pasted.primary_original_permalink.effective_thread_ts,
-            "1700000000.000010",
-        )
-
-        # 5. Plain note with no attachment or permalink
-        plain = {
-            "ts": "1700000005.000100",
-            "user": "U_OWNER",
-            "text": "Schedule dentist appointment\nCall clinic at 9am",
-        }
-        parsed_plain = parse_amy_channel_message(plain)
-        self.assertFalse(parsed_plain.is_urgent)
-        self.assertEqual(parsed_plain.urgency, 1)
-        self.assertEqual(parsed_plain.title, "Schedule dentist appointment")
-        self.assertIsNone(parsed_plain.primary_original_url)
-
-    def test_source_link_modes_original_thread_and_filtering(self) -> None:
-        web_state = _FakeSlackWebState()
-        orig_url = "https://acme.slack.com/archives/C_ORIG/p1700000000000050"
-        amy_url = "https://acme.slack.com/archives/C_AMY/p1700000010000100"
-        web_state.permalinks[("C_AMY", "1700000010.000100")] = amy_url
-        web_state.replies["C_ORIG:1700000000.000050"] = [
-            {"ts": "1700000000.000050", "user": "U_ALICE", "text": "Root question"},
-            {"ts": "1700000000.000090", "user": "U_BOB", "text": "Reply context"},
-        ]
-        web_state.history = [
-            {"ts": "1700000001.000100", "user": "U_BOT", "bot_id": "B1", "text": "Bot chatter"},
+        mcp_state.history = [
+            {"ts": "1700001001.000100", "user": "U_BOT", "bot_id": "B1", "text": "Bot chatter"},
             {
-                "ts": "1700000002.000100",
+                "ts": "1700001002.000100",
                 "user": "U_OWNER",
                 "subtype": "channel_join",
                 "text": "joined",
             },
             {
-                "ts": "1700000003.000100",
+                "ts": "1700001003.000100",
                 "user": "U_OWNER",
-                "thread_ts": "1700000001.000100",
-                "text": "Reply inside #amy thread must be skipped",
+                "subtype": "bot_message",
+                "text": "bot subtype",
             },
             {
-                "ts": "1700000004.000100",
+                "ts": "1700001004.000100",
                 "user": "U_OTHER",
                 "text": "Not in allowed_user_ids",
             },
             {
-                "ts": "1700000005.000100",
+                "ts": "1700001005.000100",
                 "user": "U_OWNER",
-                "text": "Already reacted processed",
+                "text": "Already reacted",
                 "reactions": [{"name": "inbox_tray", "count": 1}],
             },
             {
-                "ts": "1700000006.000100",
+                "ts": "1700001010.000100",
                 "user": "U_OWNER",
-                "text": "Already reacted completed",
-                "reactions": [{"name": "white_check_mark", "count": 1}],
-            },
-            {
-                "ts": "1700000007.000100",
-                "user": "U_OWNER",
-                "text": "Already in dedup store",
-            },
-            {
-                "ts": "1700000010.000100",
-                "user": "U_OWNER",
-                "text": "Needs attention now",
+                "text": "Verbatim capture",
+                "reactions": [{"name": "inbox_tray", "count": 0}],
                 "attachments": [
                     {
-                        "from_url": orig_url,
-                        "author_name": "Alice",
+                        "author_name": "Bob",
                         "channel_name": "eng",
-                        "ts": "1700000000.000050",
-                        "text": "Root question",
+                        "from_url": "https://acme.slack.com/archives/C_ENG/p1700000000000050",
+                        "pretext": "Forwarded thread",
+                        "fields": [{"title": "Env", "value": "prod"}],
+                        "text": "Raw attachment text",
+                    }
+                ],
+                "files": [
+                    {
+                        "title": "Architecture Spec",
+                        "name": "spec.pdf",
+                        "mimetype": "application/pdf",
+                        "permalink": "https://files.example.com/spec.pdf",
+                    }
+                ],
+            },
+            {
+                "ts": "1700001011.000100",
+                "user": "U_OWNER",
+                "text": "",
+                "blocks": [
+                    {
+                        "type": "section",
+                        "text": {"type": "mrkdwn", "text": "Block-only payload"},
                     }
                 ],
             },
         ]
 
-        with tempfile.TemporaryDirectory() as tmp, _FakeSlackWebServer(web_state) as slack_srv:
-            db_path = Path(tmp) / "dedup.db"
-            with DedupStore(db_path) as store:
-                store.record(
-                    "slack-amy:C_AMY:1700000007.000100",
-                    "personal",
-                    "task-0",
-                    "amy_channel",
+        with tempfile.TemporaryDirectory() as tmp, _FakeMcpServer(mcp_state) as mcp_srv:
+            backend = SlackMcpBackend(mcp_srv.mcp_url, allowed_channel_id="C_AMY")
+            with DedupStore(Path(tmp) / "dedup.db") as store:
+                cfg = SlackAmyChannelConfig(
+                    enabled=True,
+                    backend="mcp",
+                    channel_id="C_AMY",
+                    allowed_user_ids=("U_OWNER",),
+                    capture_emoji=":inbox_tray:",
                 )
-                backend = SlackWebApiBackend(
-                    "xoxb-amy-test",
-                    allowed_channel_id="C_AMY",
-                    base_url=slack_srv.base_url,
+                inlet = AmyChannelInlet(cfg, backend=backend, store=store)
+                items = inlet.poll()
+                self.assertEqual(len(items), 2)
+
+                first, second = items
+                self.assertEqual(first.external_ref, "slack-amy:C_AMY:1700001010.000100")
+                self.assertEqual(first.board, "amy")
+                self.assertEqual(first.lane, "inbox")
+                self.assertIsNone(first.urgency)
+                self.assertIn("### Attachment 1", first.body)
+                self.assertIn("Raw attachment text", first.body)
+                self.assertIn("- **Env**: prod", first.body)
+                self.assertIn("### File 1", first.body)
+                self.assertIn("Architecture Spec", first.body)
+
+                self.assertEqual(second.external_ref, "slack-amy:C_AMY:1700001011.000100")
+                self.assertIn("Block-only payload", second.body)
+
+    def test_configurable_destination_and_capture_emoji(self) -> None:
+        kaban_state = FakeKabanState(boards={"amy": "inbox", "personal": "inbox"})
+        mcp_state = _FakeMcpState()
+        mcp_state.history = [
+            {"ts": "1700001020.000100", "user": "U_OWNER", "text": "Default target"},
+        ]
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            _FakeMcpServer(mcp_state) as mcp_srv,
+            FakeKabanServer(kaban_state) as kaban_srv,
+        ):
+            backend = SlackMcpBackend(mcp_srv.mcp_url, allowed_channel_id="C_AMY")
+            kaban_client = KabanClient(kaban_srv.base_url, actor="agent:inlet")
+
+            with DedupStore(Path(tmp) / "dedup.db") as store:
+                # 1. Default destination: amy / inbox with inbox_tray
+                default_cfg = SlackAmyChannelConfig(
+                    enabled=True,
+                    backend="mcp",
+                    channel_id="C_AMY",
+                    mcp_url=mcp_srv.mcp_url,
+                )
+                inlet_default = AmyChannelInlet(
+                    default_cfg, backend=backend, kaban_client=kaban_client, store=store
+                )
+                stats1 = inlet_default.run_once()
+                self.assertTrue(stats1.ok)
+                self.assertEqual(len(kaban_state.cards["amy"]), 1)
+                card1 = next(iter(kaban_state.cards["amy"].values()))
+                self.assertEqual(card1["board"], "amy")
+                self.assertEqual(card1["lane"], "inbox")
+                self.assertEqual(
+                    mcp_state.added_reactions,
+                    [("C_AMY", "1700001020.000100", "inbox_tray")],
                 )
 
-                for mode, expected_source in (
-                    ("original", orig_url),
-                    ("amy_channel", amy_url),
-                    ("both", orig_url),
-                ):
-                    cfg = SlackAmyChannelConfig(
-                        enabled=True,
-                        channel_id="C_AMY",
-                        allowed_user_ids=("U_OWNER",),
-                        processed_emoji=":inbox_tray:",
-                        source_link_mode=mode,
-                        fetch_original_thread=True,
-                    )
-                    inlet = AmyChannelInlet(cfg, backend=backend, store=store)
-                    items = inlet.poll()
-                    self.assertEqual(len(items), 1)
-                    item = items[0]
-                    self.assertEqual(item.external_ref, "slack-amy:C_AMY:1700000010.000100")
-                    self.assertEqual(item.lane, "up-next")
-                    self.assertEqual(item.urgency, 3)
-                    self.assertEqual(item.source, expected_source)
-                    self.assertIn("## Original Thread", item.body)
-                    self.assertIn("Reply context", item.body)
-                    self.assertIn(orig_url, item.body)
-                    self.assertIn(amy_url, item.body)
+                # 2. Custom destination & capture_emoji: personal / backlog with bookmark
+                mcp_state.history = [
+                    {"ts": "1700001021.000100", "user": "U_OWNER", "text": "Custom target"},
+                ]
+                custom_cfg = SlackAmyChannelConfig(
+                    enabled=True,
+                    backend="mcp",
+                    channel_id="C_AMY",
+                    mcp_url=mcp_srv.mcp_url,
+                    target_board="personal",
+                    default_lane="backlog",
+                    card_type="note",
+                    capture_emoji=":bookmark:",
+                )
+                inlet_custom = AmyChannelInlet(
+                    custom_cfg, backend=backend, kaban_client=kaban_client, store=store
+                )
+                stats2 = inlet_custom.run_once()
+                self.assertTrue(stats2.ok)
+                self.assertEqual(len(kaban_state.cards["personal"]), 1)
+                card2 = next(iter(kaban_state.cards["personal"].values()))
+                self.assertEqual(card2["board"], "personal")
+                self.assertEqual(card2["lane"], "backlog")
+                self.assertEqual(
+                    mcp_state.added_reactions[-1],
+                    ("C_AMY", "1700001021.000100", "bookmark"),
+                )
 
     def test_channel_lock_and_idempotency_both_backends(self) -> None:
         web_state = _FakeSlackWebState()
@@ -774,6 +926,17 @@ class AmyChannelTests(unittest.TestCase):
             for _, args, _ in mcp_state.tool_calls:
                 self.assertNotEqual(args.get("channel"), "C_OTHER")
 
+            # Also verify AmyChannelInlet._safe_add_reaction enforces channel lock
+            cfg_lock = SlackAmyChannelConfig(
+                enabled=True,
+                backend="mcp",
+                channel_id="C_AMY",
+                mcp_url=mcp_srv.mcp_url,
+            )
+            inlet_lock = AmyChannelInlet(cfg_lock, backend=mcp_backend)
+            with self.assertRaises(PermissionError):
+                inlet_lock._safe_add_reaction("C_OTHER", "1700000001.000100", "inbox_tray")
+
     def test_mcp_backend_handshake_sse_json_text_plaintext_and_custom_tools(self) -> None:
         custom_tools = SlackMcpToolsConfig(
             history_tool="slack_get_channel_history",
@@ -786,6 +949,10 @@ class AmyChannelTests(unittest.TestCase):
             replies_ts_arg="thread_ts",
             reaction_ts_arg="message_ts",
             emoji_arg="reaction",
+            reply_thread_ts_arg="thread_ts",
+            reply_text_arg="text",
+            response_format_arg="output_format",
+            response_format="compact",
         )
         mcp_state = _FakeMcpState()
         mcp_state.tools = custom_tools
@@ -849,6 +1016,7 @@ class AmyChannelTests(unittest.TestCase):
             last_name, last_args, last_headers = mcp_state.tool_calls[-1]
             self.assertEqual(last_name, "slack_get_channel_history")
             self.assertEqual(last_args["channel_id"], "C_AMY")
+            self.assertEqual(last_args["output_format"], "compact")
             self.assertEqual(last_headers["mcp-session-id"], "mcp-sess-42")
             self.assertEqual(last_headers["authorization"], "Bearer mcp-secret-token")
             self.assertEqual(last_headers["x-workspace"], "eng")
@@ -863,220 +1031,20 @@ class AmyChannelTests(unittest.TestCase):
                 "https://slack.com/archives/C_AMY/p1700000200000300",
             )
 
-    def test_end_to_end_forward_feedback_and_completion_discard_sync(self) -> None:
-        kaban_state = FakeKabanState(boards={"amy": "inbox", "personal": "inbox"})
+    def test_dry_run_safety_real_fixture_zero_side_effects_and_zero_db_rows(self) -> None:
+        tools = _real_slack_read_channel_tools()
+        kaban_state = FakeKabanState()
         mcp_state = _FakeMcpState()
-        mcp_state.history = [
-            {
-                "ts": "1700000100.000100",
-                "user": "U_OWNER",
-                "text": "Review Q4 roadmap when free",
-                "attachments": [
-                    {
-                        "from_url": "https://acme.slack.com/archives/C_PRODUCT/p1700000090000010",
-                        "author_name": "PM",
-                        "channel_name": "product",
-                        "ts": "1700000090.000010",
-                        "text": "Draft Q4 goals posted.",
-                    }
-                ],
-            },
-            {
-                "ts": "1700000200.000200",
-                "user": "U_OWNER",
-                "text": "Urgent: fix prod webhook timeout",
-            },
-            {
-                "ts": "1700000300.000300",
-                "user": "U_OWNER",
-                "text": "ASAP check invoice discrepancy",
-            },
-        ]
-
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            _FakeMcpServer(mcp_state) as mcp_srv,
-            FakeKabanServer(kaban_state) as kaban_srv,
-        ):
-            db_path = Path(tmp) / "dedup.db"
-            cfg = SlackAmyChannelConfig(
-                enabled=True,
-                backend="mcp",
-                channel_id="C_AMY",
-                mcp_url=mcp_srv.mcp_url,
-                target_board="personal",
-                card_type="note",
-                replace_processed_emoji=True,
-                reply_on_status_change=True,
-                kaban_web_url="https://kaban.example.com",
-            )
-            backend = SlackMcpBackend(mcp_srv.mcp_url, allowed_channel_id="C_AMY")
-            kaban_client = KabanClient(kaban_srv.base_url, actor="agent:inlet")
-
-            with DedupStore(db_path) as store:
-                inlet = AmyChannelInlet(
-                    cfg,
-                    backend=backend,
-                    kaban_client=kaban_client,
-                    store=store,
-                )
-
-                # Run 1: creates 3 cards, adds processed_emoji + replies with card ID & URL
-                stats1 = inlet.run_once()
-                self.assertTrue(stats1.ok)
-                self.assertEqual(stats1.items_seen, 3)
-                self.assertEqual(stats1.cards_created, 3)
-
-                cards = list(kaban_state.cards["personal"].values())
-                self.assertEqual(len(cards), 3)
-                by_ref = {c["external_ref"]: c for c in cards}
-
-                c1 = by_ref["slack-amy:C_AMY:1700000100.000100"]
-                c2 = by_ref["slack-amy:C_AMY:1700000200.000200"]
-                c3 = by_ref["slack-amy:C_AMY:1700000300.000300"]
-                self.assertEqual(c1["lane"], "backlog")
-                self.assertEqual(c1["urgency"], 1)
-                self.assertEqual(c1["type"], "note")
-                self.assertEqual(c2["lane"], "up-next")
-                self.assertEqual(c2["urgency"], 3)
-                self.assertEqual(c3["lane"], "up-next")
-                self.assertEqual(c3["urgency"], 3)
-
-                self.assertEqual(len(mcp_state.added_reactions), 3)
-                self.assertEqual(len(mcp_state.posted_replies), 3)
-                for card in (c1, c2, c3):
-                    expected_url = build_kaban_card_url(
-                        "https://kaban.example.com", "personal", card["id"]
-                    )
-                    matching_replies = [
-                        txt for _, _, txt in mcp_state.posted_replies if card["id"] in txt
-                    ]
-                    self.assertEqual(len(matching_replies), 1)
-                    self.assertIn(expected_url, matching_replies[0])
-                    self.assertIn(card["lane"], matching_replies[0])
-
-                open_tracked = store.list_tracked_cards("open")
-                self.assertEqual(len(open_tracked), 3)
-
-                # Run 2 (no changes): skips local dedup before RPCs, cards stay open
-                stats2 = inlet.run_once()
-                self.assertTrue(stats2.ok)
-                self.assertEqual(stats2.items_seen, 0)
-                self.assertEqual(stats2.cards_created, 0)
-                self.assertEqual(len(mcp_state.posted_replies), 3)
-
-                # Move c1 -> done, delete c2 (404), move c3 -> wont-do
-                kaban_client.move_card("personal", c1["id"], "done")
-                with kaban_state.lock:
-                    del kaban_state.cards["personal"][c2["id"]]
-                kaban_client.move_card("personal", c3["id"], "wont-do")
-
-                # Verify KabanNotFoundError is raised cleanly on deleted card
-                with self.assertRaises(KabanNotFoundError):
-                    kaban_client.get_card("personal", c2["id"])
-
-                # Run 3: syncs completed + discarded reactions and status replies
-                stats3 = inlet.run_once()
-                self.assertTrue(stats3.ok)
-                self.assertIsNotNone(inlet.last_sync_stats)
-                assert inlet.last_sync_stats is not None
-                self.assertEqual(inlet.last_sync_stats.completed, 1)
-                self.assertEqual(inlet.last_sync_stats.discarded, 2)
-
-                self.assertIn(
-                    ("C_AMY", "1700000100.000100", "white_check_mark"),
-                    mcp_state.added_reactions,
-                )
-                self.assertIn(
-                    ("C_AMY", "1700000200.000200", "wastebasket"),
-                    mcp_state.added_reactions,
-                )
-                self.assertIn(
-                    ("C_AMY", "1700000300.000300", "wastebasket"),
-                    mcp_state.added_reactions,
-                )
-                # replace_processed_emoji=True removed inbox_tray on all 3
-                self.assertEqual(len(mcp_state.removed_reactions), 3)
-                # reply_on_status_change=True posted 3 more replies (total 6)
-                self.assertEqual(len(mcp_state.posted_replies), 6)
-
-                self.assertEqual(store.list_tracked_cards("open"), [])
-                self.assertEqual(len(store.list_tracked_cards("completed")), 1)
-                self.assertEqual(len(store.list_tracked_cards("discarded")), 2)
-
-                # Run 4: already transitioned -> no extra Slack/Kaban sync actions
-                reply_count_before = len(mcp_state.posted_replies)
-                stats4 = inlet.run_once()
-                self.assertTrue(stats4.ok)
-                assert inlet.last_sync_stats is not None
-                self.assertEqual(inlet.last_sync_stats.checked, 0)
-                self.assertEqual(len(mcp_state.posted_replies), reply_count_before)
-
-    def test_slack_feedback_failure_preserves_created_card_and_flags_disable_writes(self) -> None:
-        kaban_state = FakeKabanState(boards={"personal": "inbox"})
-        mcp_state = _FakeMcpState()
-        mcp_state.fail_writes = True
-        mcp_state.history = [
-            {"ts": "1700000500.000100", "user": "U_OWNER", "text": "Buy coffee beans"}
-        ]
-
-        with (
-            tempfile.TemporaryDirectory() as tmp,
-            _FakeMcpServer(mcp_state) as mcp_srv,
-            FakeKabanServer(kaban_state) as kaban_srv,
-        ):
-            backend = SlackMcpBackend(mcp_srv.mcp_url, allowed_channel_id="C_AMY")
-            kaban_client = KabanClient(kaban_srv.base_url, actor="agent:inlet")
-
-            with DedupStore(Path(tmp) / "dedup.db") as store:
-                cfg_fail = SlackAmyChannelConfig(
-                    enabled=True,
-                    backend="mcp",
-                    channel_id="C_AMY",
-                    mcp_url=mcp_srv.mcp_url,
-                    react_on_create=True,
-                    reply_in_thread=True,
-                    sync_status_reactions=False,
-                )
-                inlet = AmyChannelInlet(
-                    cfg_fail, backend=backend, kaban_client=kaban_client, store=store
-                )
-                stats = inlet.run_once()
-                self.assertTrue(stats.ok)
-                self.assertEqual(stats.cards_created, 1)
-                self.assertEqual(len(kaban_state.cards["personal"]), 1)
-                self.assertEqual(len(store.list_tracked_cards("open")), 1)
-
-                # When write flags are all disabled, zero write tool calls happen
-                mcp_state.fail_writes = False
-                mcp_state.tool_calls.clear()
-                mcp_state.history = [
-                    {"ts": "1700000600.000100", "user": "U_OWNER", "text": "Quiet note"}
-                ]
-                cfg_quiet = SlackAmyChannelConfig(
-                    enabled=True,
-                    backend="mcp",
-                    channel_id="C_AMY",
-                    mcp_url=mcp_srv.mcp_url,
-                    react_on_create=False,
-                    reply_in_thread=False,
-                    sync_status_reactions=False,
-                )
-                inlet_quiet = AmyChannelInlet(
-                    cfg_quiet, backend=backend, kaban_client=kaban_client, store=store
-                )
-                stats_q = inlet_quiet.run_once()
-                self.assertTrue(stats_q.ok)
-                self.assertEqual(stats_q.cards_created, 1)
-                self.assertEqual(mcp_state.added_reactions, [])
-                self.assertEqual(mcp_state.posted_replies, [])
-
-    def test_dry_run_safety_creates_zero_cards_reactions_replies_or_db_rows(self) -> None:
-        kaban_state = FakeKabanState(boards={"personal": "inbox"})
-        mcp_state = _FakeMcpState()
-        mcp_state.history = [
-            {"ts": "1700000700.000100", "user": "U_OWNER", "text": "Urgent dry-run check"}
-        ]
+        mcp_state.tools = tools
+        msg_text = (
+            "Channel: amy (C_AMY)\n\n"
+            "=== Message from Alice <alice@example.com> (U_OWNER) "
+            "at 2026-12-05 10:00:00 UTC === \n"
+            "Message TS: 1700001000.000100\n"
+            "> Redacted message text\n"
+            "> Redacted forwarded content or links\n"
+        )
+        mcp_state.history_responder = lambda _args: _real_mcp_read_channel_result(msg_text)
 
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -1092,34 +1060,667 @@ class AmyChannelTests(unittest.TestCase):
                     backend="mcp",
                     channel_id="C_AMY",
                     mcp_url=mcp_srv.mcp_url,
+                    mcp=tools,
                 ),
             )
-            backend = SlackMcpBackend(mcp_srv.mcp_url, allowed_channel_id="C_AMY")
+            backend = SlackMcpBackend(mcp_srv.mcp_url, allowed_channel_id="C_AMY", tools=tools)
             inlet = AmyChannelInlet(cfg.slack_amy_channel, backend=backend)
-            daemon = InletDaemon(cfg, inlets=[inlet], dry_run=True)
-            try:
-                stats_list = daemon.run_once()
-                self.assertEqual(len(stats_list), 1)
-                self.assertTrue(stats_list[0].ok)
-                self.assertEqual(stats_list[0].dry_run_would_create, 1)
-                self.assertEqual(stats_list[0].cards_created, 0)
-            finally:
-                daemon.close()
 
-            self.assertEqual(kaban_state.cards["personal"], {})
+            # 1. Dry-run when DB does not exist yet
+            daemon1 = InletDaemon(cfg, inlets=[inlet], dry_run=True)
+            try:
+                stats_list = daemon1.run_once()
+                self.assertEqual(len(stats_list), 1)
+                st = stats_list[0]
+                self.assertTrue(st.ok)
+                self.assertEqual(st.items_seen, 1)
+                self.assertEqual(st.dry_run_would_create, 1)
+                self.assertEqual(st.cards_created, 0)
+            finally:
+                daemon1.close()
+
+            self.assertEqual(kaban_state.cards["amy"], {})
             self.assertEqual(mcp_state.added_reactions, [])
             self.assertEqual(mcp_state.removed_reactions, [])
             self.assertEqual(mcp_state.posted_replies, [])
             self.assertFalse(db_path.exists())
 
+            # 2. Dry-run against an existing empty DB leaves 0 rows in all tables
+            with DedupStore(db_path):
+                pass
+            daemon2 = InletDaemon(cfg, inlets=[inlet], dry_run=True)
+            try:
+                stats_list2 = daemon2.run_once()
+                self.assertEqual(len(stats_list2), 1)
+                st2 = stats_list2[0]
+                self.assertTrue(st2.ok)
+                self.assertEqual(st2.items_seen, 1)
+                self.assertEqual(st2.dry_run_would_create, 1)
+                self.assertEqual(st2.cards_created, 0)
+            finally:
+                daemon2.close()
+
+            self.assertEqual(kaban_state.cards["amy"], {})
+            self.assertEqual(mcp_state.added_reactions, [])
+            self.assertEqual(mcp_state.posted_replies, [])
+            conn = sqlite3.connect(str(db_path))
+            try:
+                for table in ("seen_refs", "capture_acks", "inlet_state"):
+                    cnt = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+                    self.assertEqual(cnt, 0, msg=f"expected 0 rows in {table}")
+            finally:
+                conn.close()
+
+    def test_idempotency_prevents_duplicate_cards_and_reactions(self) -> None:
+        tools = _real_slack_read_channel_tools()
+        kaban_state = FakeKabanState()
+        mcp_state = _FakeMcpState()
+        mcp_state.tools = tools
+
+        base_msg = (
+            "Channel: amy (C_AMY)\n\n"
+            "=== Message from Alice <alice@example.com> (U_OWNER) "
+            "at 2026-12-05 10:00:00 UTC ===\n"
+            "Message TS: 1700001000.000100\n"
+            "> Capture once only\n"
+        )
+        acked_msg = base_msg + "Reactions: :inbox_tray:\n"
+        mcp_state.history_responder = lambda _args: _real_mcp_read_channel_result(base_msg)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            _FakeMcpServer(mcp_state) as mcp_srv,
+            FakeKabanServer(kaban_state) as kaban_srv,
+        ):
+            cfg = SlackAmyChannelConfig(
+                enabled=True,
+                backend="mcp",
+                channel_id="C_AMY",
+                mcp_url=mcp_srv.mcp_url,
+                mcp=tools,
+            )
+            backend = SlackMcpBackend(mcp_srv.mcp_url, allowed_channel_id="C_AMY", tools=tools)
+            kaban_client = KabanClient(kaban_srv.base_url, actor="agent:inlet")
+
+            with DedupStore(Path(tmp) / "dedup.db") as store:
+                inlet = AmyChannelInlet(
+                    cfg, backend=backend, kaban_client=kaban_client, store=store
+                )
+                s1 = inlet.run_once()
+                self.assertTrue(s1.ok)
+                self.assertEqual(s1.cards_created, 1)
+                self.assertEqual(len(mcp_state.added_reactions), 1)
+
+                # Re-poll before Slack reflects reaction: local dedup skips without duplicates
+                s2 = inlet.run_once()
+                self.assertTrue(s2.ok)
+                self.assertEqual(s2.items_seen, 0)
+                self.assertEqual(s2.cards_created, 0)
+                self.assertEqual(len(kaban_state.cards["amy"]), 1)
+                self.assertEqual(len(mcp_state.added_reactions), 1)
+
+                # Re-poll with :inbox_tray: on message: still 0 duplicates
+                mcp_state.history_responder = lambda _args: _real_mcp_read_channel_result(
+                    acked_msg
+                )
+                s3 = inlet.run_once()
+                self.assertTrue(s3.ok)
+                self.assertEqual(s3.items_seen, 0)
+                self.assertEqual(s3.cards_created, 0)
+                self.assertEqual(len(kaban_state.cards["amy"]), 1)
+                self.assertEqual(len(mcp_state.added_reactions), 1)
+
+            # Fresh local DB + un-reacted Slack message -> remote dedup prevents duplicate card
+            mcp_state.history_responder = lambda _args: _real_mcp_read_channel_result(base_msg)
+            with DedupStore(Path(tmp) / "fresh.db") as fresh_store:
+                inlet_fresh = AmyChannelInlet(
+                    cfg, backend=backend, kaban_client=kaban_client, store=fresh_store
+                )
+                s4 = inlet_fresh.run_once()
+                self.assertTrue(s4.ok)
+                self.assertEqual(s4.cards_created, 0)
+                self.assertEqual(s4.cards_skipped_remote, 1)
+                self.assertEqual(len(kaban_state.cards["amy"]), 1)
+
+    def test_malformed_and_empty_mcp_responses(self) -> None:
+        tools = _real_slack_read_channel_tools()
+        kaban_state = FakeKabanState()
+        mcp_state = _FakeMcpState()
+        mcp_state.tools = tools
+
+        malformed_cases: list[tuple[str, dict[str, Any]]] = [
+            (
+                "unparseable_messages_str",
+                _real_mcp_read_channel_result(
+                    "Channel: amy (C_AMY)\n\nUnexpected non-message text format!"
+                ),
+            ),
+            (
+                "missing_message_ts",
+                _real_mcp_read_channel_result(
+                    "Channel: amy (C_AMY)\n\n"
+                    "=== Message from Alice (U_OWNER) at 2026-12-05 10:00:00 UTC ===\n"
+                    "> Missing TS header line\n"
+                ),
+            ),
+            (
+                "missing_messages_key",
+                {"content": [{"type": "text", "text": json.dumps({"unexpected": "shape"})}]},
+            ),
+            (
+                "non_list_non_str_messages",
+                {"content": [{"type": "text", "text": json.dumps({"messages": 12345})}]},
+            ),
+        ]
+
+        empty_cases: list[tuple[str, dict[str, Any]]] = [
+            ("channel_preamble_only", _real_mcp_read_channel_result("Channel: amy (C_AMY)\n")),
+            ("no_messages_found", _real_mcp_read_channel_result("No messages found.")),
+            (
+                "empty_list_json",
+                {"content": [{"type": "text", "text": json.dumps({"messages": []})}]},
+            ),
+        ]
+
+        with (
+            _FakeMcpServer(mcp_state) as mcp_srv,
+            FakeKabanServer(kaban_state) as kaban_srv,
+        ):
+            backend = SlackMcpBackend(mcp_srv.mcp_url, allowed_channel_id="C_AMY", tools=tools)
+
+            for idx, (label, payload) in enumerate(malformed_cases):
+                with self.subTest(malformed=label), tempfile.TemporaryDirectory() as tmp:
+                    mcp_state.history_responder = lambda _args, p=payload: p
+                    with self.assertRaises(SlackBackendError):
+                        backend.get_channel_history_page("C_AMY")
+
+                    state_dir = Path(tmp) / f"state-{idx}"
+                    cfg = InletsConfig(
+                        state_dir=state_dir,
+                        kaban=KabanConfig(url=kaban_srv.base_url),
+                        slack_amy_channel=SlackAmyChannelConfig(
+                            enabled=True,
+                            backend="mcp",
+                            channel_id="C_AMY",
+                            mcp_url=mcp_srv.mcp_url,
+                            mcp=tools,
+                        ),
+                    )
+                    inlet = AmyChannelInlet(cfg.slack_amy_channel, backend=backend)
+                    daemon = InletDaemon(cfg, inlets=[inlet])
+                    try:
+                        stats_list = daemon.run_once()
+                    finally:
+                        daemon.close()
+
+                    self.assertEqual(len(stats_list), 1)
+                    st = stats_list[0]
+                    self.assertFalse(st.ok)
+                    self.assertEqual(st.errors, 1)
+                    self.assertEqual(st.items_seen, 0)
+
+                    with DedupStore(state_dir / "dedup.db", read_only=True) as ro_store:
+                        runs = ro_store.get_status()["inlet_runs"]
+                    self.assertEqual(len(runs), 1)
+                    self.assertEqual(runs[0]["last_status"], "error")
+                    self.assertTrue(runs[0]["last_error"])
+
+            for idx, (label, payload) in enumerate(empty_cases):
+                with self.subTest(empty=label), tempfile.TemporaryDirectory() as tmp:
+                    mcp_state.history_responder = lambda _args, p=payload: p
+                    state_dir = Path(tmp) / f"empty-state-{idx}"
+                    cfg = InletsConfig(
+                        state_dir=state_dir,
+                        kaban=KabanConfig(url=kaban_srv.base_url),
+                        slack_amy_channel=SlackAmyChannelConfig(
+                            enabled=True,
+                            backend="mcp",
+                            channel_id="C_AMY",
+                            mcp_url=mcp_srv.mcp_url,
+                            mcp=tools,
+                        ),
+                    )
+                    inlet = AmyChannelInlet(cfg.slack_amy_channel, backend=backend)
+                    daemon = InletDaemon(cfg, inlets=[inlet])
+                    try:
+                        stats_list = daemon.run_once()
+                    finally:
+                        daemon.close()
+
+                    self.assertEqual(len(stats_list), 1)
+                    st = stats_list[0]
+                    self.assertTrue(st.ok)
+                    self.assertEqual(st.errors, 0)
+                    self.assertEqual(st.items_seen, 0)
+
+                    with DedupStore(state_dir / "dedup.db", read_only=True) as ro_store:
+                        runs = ro_store.get_status()["inlet_runs"]
+                    self.assertEqual(len(runs), 1)
+                    self.assertEqual(runs[0]["last_status"], "ok")
+                    self.assertIsNone(runs[0]["last_error"])
+
+    def test_pagination_cursor_pagination_info_latest_fallback_and_watermark(self) -> None:
+        tools = _real_slack_read_channel_tools()
+        kaban_state = FakeKabanState()
+        mcp_state = _FakeMcpState()
+        mcp_state.tools = tools
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            _FakeMcpServer(mcp_state) as mcp_srv,
+            FakeKabanServer(kaban_state) as kaban_srv,
+        ):
+            kaban_client = KabanClient(kaban_srv.base_url, actor="agent:inlet")
+
+            # 1. Structured next_cursor pagination (captures older messages across pages)
+            def _structured_pages(args: dict[str, Any]) -> dict[str, Any]:
+                cur = args.get("cursor")
+                if not cur:
+                    data = {
+                        "ok": True,
+                        "messages": [
+                            {"ts": "1700001030.000100", "user": "U_OWNER", "text": "Newest 3"},
+                            {"ts": "1700001020.000100", "user": "U_OWNER", "text": "Middle 2"},
+                        ],
+                        "next_cursor": "cursor-page-2",
+                    }
+                else:
+                    self.assertEqual(cur, "cursor-page-2")
+                    data = {
+                        "ok": True,
+                        "messages": [
+                            {"ts": "1700001010.000100", "user": "U_OWNER", "text": "Older 1"},
+                        ],
+                        "has_more": False,
+                    }
+                return {"structuredContent": data}
+
+            mcp_state.history_responder = _structured_pages
+            cfg1 = SlackAmyChannelConfig(
+                enabled=True,
+                backend="mcp",
+                channel_id="C_AMY",
+                mcp_url=mcp_srv.mcp_url,
+                mcp=tools,
+            )
+            backend1 = SlackMcpBackend(mcp_srv.mcp_url, allowed_channel_id="C_AMY", tools=tools)
+            with DedupStore(Path(tmp) / "p1.db") as store1:
+                inlet1 = AmyChannelInlet(
+                    cfg1, backend=backend1, kaban_client=kaban_client, store=store1
+                )
+                items1 = inlet1.poll()
+                self.assertEqual(
+                    [it.external_ref for it in items1],
+                    [
+                        "slack-amy:C_AMY:1700001010.000100",
+                        "slack-amy:C_AMY:1700001020.000100",
+                        "slack-amy:C_AMY:1700001030.000100",
+                    ],
+                )
+
+            # 2. Cursor extracted from pagination_info text
+            def _info_cursor_pages(args: dict[str, Any]) -> dict[str, Any]:
+                if not args.get("cursor"):
+                    return _real_mcp_read_channel_result(
+                        "Channel: amy (C_AMY)\n\n"
+                        "=== Message from Alice (U_OWNER) at 2026-12-05 10:02:00 UTC ===\n"
+                        "Message TS: 1700002020.000100\n> Page 1 newer\n",
+                        pagination_info="More messages available. next_cursor=cur_info_2",
+                    )
+                self.assertEqual(args.get("cursor"), "cur_info_2")
+                return _real_mcp_read_channel_result(
+                    "Channel: amy (C_AMY)\n\n"
+                    "=== Message from Alice (U_OWNER) at 2026-12-05 10:01:00 UTC ===\n"
+                    "Message TS: 1700002010.000100\n> Page 2 older\n",
+                    pagination_info="There are no more messages available.\n",
+                )
+
+            mcp_state.history_responder = _info_cursor_pages
+            with DedupStore(Path(tmp) / "p2.db") as store2:
+                inlet2 = AmyChannelInlet(
+                    cfg1, backend=backend1, kaban_client=kaban_client, store=store2
+                )
+                items2 = inlet2.poll()
+                self.assertEqual(
+                    [it.external_ref for it in items2],
+                    [
+                        "slack-amy:C_AMY:1700002010.000100",
+                        "slack-amy:C_AMY:1700002020.000100",
+                    ],
+                )
+
+            # 3. latest backward fallback when pagination_info indicates more without cursor
+            seen_latest: list[str | None] = []
+
+            def _latest_fallback_pages(args: dict[str, Any]) -> dict[str, Any]:
+                seen_latest.append(args.get("latest"))
+                if not args.get("latest"):
+                    return _real_mcp_read_channel_result(
+                        "Channel: amy (C_AMY)\n\n"
+                        "=== Message from Alice (U_OWNER) at 2026-12-05 10:02:00 UTC ===\n"
+                        "Message TS: 1700003020.000100\n> Latest page 1\n",
+                        pagination_info="There are more messages available.",
+                    )
+                return _real_mcp_read_channel_result(
+                    "Channel: amy (C_AMY)\n\n"
+                    "=== Message from Alice (U_OWNER) at 2026-12-05 10:01:00 UTC ===\n"
+                    "Message TS: 1700003010.000100\n> Latest page 2\n",
+                    pagination_info="There are no more messages available.\n",
+                )
+
+            mcp_state.history_responder = _latest_fallback_pages
+            with DedupStore(Path(tmp) / "p3.db") as store3:
+                inlet3 = AmyChannelInlet(
+                    cfg1, backend=backend1, kaban_client=kaban_client, store=store3
+                )
+                items3 = inlet3.poll()
+                self.assertEqual(seen_latest, [None, "1700003020.000100"])
+                self.assertEqual(
+                    [it.external_ref for it in items3],
+                    [
+                        "slack-amy:C_AMY:1700003010.000100",
+                        "slack-amy:C_AMY:1700003020.000100",
+                    ],
+                )
+
+            # 3b. max_pages cap bounds pagination loop cleanly
+            page_calls = 0
+
+            def _infinite_pages(_args: dict[str, Any]) -> dict[str, Any]:
+                nonlocal page_calls
+                page_calls += 1
+                ts_val = f"17000040{page_calls:02d}.000100"
+                return {
+                    "structuredContent": {
+                        "ok": True,
+                        "messages": [{"ts": ts_val, "user": "U_OWNER", "text": f"P{page_calls}"}],
+                        "next_cursor": f"cur-{page_calls + 1}",
+                    }
+                }
+
+            mcp_state.history_responder = _infinite_pages
+            cfg_capped = SlackAmyChannelConfig(
+                enabled=True,
+                backend="mcp",
+                channel_id="C_AMY",
+                mcp_url=mcp_srv.mcp_url,
+                mcp=tools,
+                max_pages=2,
+            )
+            with DedupStore(Path(tmp) / "p3b.db") as store3b:
+                inlet3b = AmyChannelInlet(
+                    cfg_capped, backend=backend1, kaban_client=kaban_client, store=store3b
+                )
+                items3b = inlet3b.poll()
+                self.assertEqual(page_calls, 2)
+                self.assertEqual(len(items3b), 2)
+
+            # 4. Watermark persistence + overlap window + failure holdback
+            wm_kaban_state = FakeKabanState(
+                refused_refs={"slack-amy:C_AMY:1700001010.000100": (500, "temp outage")}
+            )
+            recorded_oldest: list[str | None] = []
+
+            def _wm_history(args: dict[str, Any]) -> dict[str, Any]:
+                recorded_oldest.append(args.get("oldest"))
+                return _real_mcp_read_channel_result(
+                    "Channel: amy (C_AMY)\n\n"
+                    "=== Message from Alice (U_OWNER) at 2026-12-05 10:00:00 UTC ===\n"
+                    "Message TS: 1700001000.000100\n> First ok\n\n"
+                    "=== Message from Alice (U_OWNER) at 2026-12-05 10:01:00 UTC ===\n"
+                    "Message TS: 1700001010.000100\n> Second fails first\n\n"
+                    "=== Message from Alice (U_OWNER) at 2026-12-05 10:02:00 UTC ===\n"
+                    "Message TS: 1700001020.000100\n> Third ok\n"
+                )
+
+            mcp_state.history_responder = _wm_history
+            cfg_wm = SlackAmyChannelConfig(
+                enabled=True,
+                backend="mcp",
+                channel_id="C_AMY",
+                mcp_url=mcp_srv.mcp_url,
+                mcp=tools,
+                lookback_hours=2,
+                watermark_overlap_seconds=300,
+            )
+            with FakeKabanServer(wm_kaban_state) as wm_srv, DedupStore(Path(tmp) / "wm.db") as wms:
+                wm_client = KabanClient(wm_srv.base_url, actor="agent:inlet")
+                inlet_wm = AmyChannelInlet(
+                    cfg_wm, backend=backend1, kaban_client=wm_client, store=wms
+                )
+                now_dt = datetime(2026, 12, 5, 12, 0, 0, tzinfo=UTC)
+
+                # Poll 1: msg 2 fails -> watermark held at msg 1 (1700001000.000100)
+                s1 = inlet_wm.run_once(now=now_dt)
+                self.assertFalse(s1.ok)
+                self.assertEqual(s1.cards_created, 2)
+                self.assertEqual(s1.errors, 1)
+                self.assertEqual(
+                    recorded_oldest[0],
+                    f"{(now_dt.timestamp() - 7200):.6f}",
+                )
+                self.assertEqual(
+                    wms.get_state("amy_channel:watermark:C_AMY"),
+                    "1700001000.000100",
+                )
+                self.assertIsNone(wms.get_capture_ack("slack-amy:C_AMY:1700001010.000100"))
+
+                # Poll 2: refusal cleared -> oldest uses watermark - 300s, msg 2 captured
+                wm_kaban_state.refused_refs.pop("slack-amy:C_AMY:1700001010.000100")
+                s2 = inlet_wm.run_once(now=now_dt)
+                self.assertTrue(s2.ok)
+                self.assertEqual(s2.cards_created, 1)
+                self.assertEqual(len(wm_kaban_state.cards["amy"]), 3)
+                expected_oldest_2 = f"{max(0.0, float('1700001000.000100') - 300):.6f}"
+                self.assertEqual(recorded_oldest[1], expected_oldest_2)
+                self.assertEqual(
+                    wms.get_state("amy_channel:watermark:C_AMY"),
+                    "1700001020.000100",
+                )
+
+                # Poll 3: oldest advances to new watermark - 300s
+                s3 = inlet_wm.run_once(now=now_dt)
+                self.assertTrue(s3.ok)
+                self.assertEqual(s3.items_seen, 0)
+                expected_oldest_3 = f"{max(0.0, float('1700001020.000100') - 300):.6f}"
+                self.assertEqual(recorded_oldest[2], expected_oldest_3)
+
+    def test_ack_after_capture_and_reaction_retry_without_duplicate_cards(self) -> None:
+        tools = _real_slack_read_channel_tools()
+        mcp_state = _FakeMcpState()
+        mcp_state.tools = tools
+
+        with tempfile.TemporaryDirectory() as tmp, _FakeMcpServer(mcp_state) as mcp_srv:
+            cfg = SlackAmyChannelConfig(
+                enabled=True,
+                backend="mcp",
+                channel_id="C_AMY",
+                mcp_url=mcp_srv.mcp_url,
+                mcp=tools,
+            )
+            backend = SlackMcpBackend(mcp_srv.mcp_url, allowed_channel_id="C_AMY", tools=tools)
+
+            # 1. Kaban create_card fails -> 0 reactions, errors >= 1, no capture_acks row
+            ref_fail = "slack-amy:C_AMY:1700001000.000100"
+            kaban_fail_state = FakeKabanState(refused_refs={ref_fail: (500, "kaban unavailable")})
+            mcp_state.history_responder = lambda _args: _real_mcp_read_channel_result(
+                "Channel: amy (C_AMY)\n\n"
+                "=== Message from Alice (U_OWNER) at 2026-12-05 10:00:00 UTC ===\n"
+                "Message TS: 1700001000.000100\n> Card failure test\n"
+            )
+            with FakeKabanServer(kaban_fail_state) as k_srv, DedupStore(
+                Path(tmp) / "fail.db"
+            ) as store:
+                inlet = AmyChannelInlet(
+                    cfg,
+                    backend=backend,
+                    kaban_client=KabanClient(k_srv.base_url, actor="agent:inlet"),
+                    store=store,
+                )
+                s_fail = inlet.run_once()
+                self.assertFalse(s_fail.ok)
+                self.assertGreaterEqual(s_fail.errors, 1)
+                self.assertEqual(mcp_state.added_reactions, [])
+                self.assertIsNone(store.get_capture_ack(ref_fail))
+                self.assertFalse(store.has(ref_fail))
+
+            # 2. create_card succeeds + add_reaction fails -> pending ack; retry on next poll
+            kaban_state = FakeKabanState()
+            mcp_state.fail_writes = True
+            mcp_state.added_reactions.clear()
+            with FakeKabanServer(kaban_state) as k_srv, DedupStore(Path(tmp) / "ack.db") as store:
+                client = KabanClient(k_srv.base_url, actor="agent:inlet")
+                inlet = AmyChannelInlet(cfg, backend=backend, kaban_client=client, store=store)
+
+                s1 = inlet.run_once()
+                self.assertFalse(s1.ok)
+                self.assertEqual(s1.errors, 1)
+                self.assertEqual(s1.cards_created, 1)
+                self.assertEqual(len(kaban_state.cards["amy"]), 1)
+                self.assertEqual(mcp_state.added_reactions, [])
+                pending = store.list_pending_capture_acks(channel_id="C_AMY")
+                self.assertEqual(len(pending), 1)
+                self.assertEqual(pending[0].dedup_key, ref_fail)
+                self.assertIsNone(pending[0].acked_at)
+
+                # Next poll: add_reaction recovers -> only reaction retried, 0 duplicate cards
+                mcp_state.fail_writes = False
+                s2 = inlet.run_once()
+                self.assertTrue(s2.ok)
+                self.assertEqual(s2.errors, 0)
+                self.assertEqual(s2.cards_created, 0)
+                self.assertEqual(len(kaban_state.cards["amy"]), 1)
+                self.assertEqual(
+                    mcp_state.added_reactions,
+                    [("C_AMY", "1700001000.000100", "inbox_tray")],
+                )
+                self.assertEqual(store.list_pending_capture_acks(channel_id="C_AMY"), [])
+                self.assertTrue(store.is_capture_acked(ref_fail))
+                create_posts = [
+                    r for r in kaban_state.requests if r[0] == "POST" and r[1].endswith("/cards")
+                ]
+                self.assertEqual(len(create_posts), 1)
+
+                # 3. skipped_remote path with failed reaction -> retry succeeds with 0 extra cards
+                mcp_state.fail_writes = True
+                mcp_state.added_reactions.clear()
+                mcp_state.already_reacted.clear()
+                with DedupStore(Path(tmp) / "remote.db") as remote_store:
+                    inlet_r = AmyChannelInlet(
+                        cfg, backend=backend, kaban_client=client, store=remote_store
+                    )
+                    sr1 = inlet_r.run_once()
+                    self.assertFalse(sr1.ok)
+                    self.assertEqual(sr1.cards_created, 0)
+                    self.assertEqual(sr1.cards_skipped_remote, 1)
+                    self.assertEqual(sr1.errors, 1)
+                    self.assertEqual(len(remote_store.list_pending_capture_acks()), 1)
+
+                    mcp_state.fail_writes = False
+                    sr2 = inlet_r.run_once()
+                    self.assertTrue(sr2.ok)
+                    self.assertEqual(sr2.cards_created, 0)
+                    self.assertTrue(remote_store.is_capture_acked(ref_fail))
+                    self.assertEqual(
+                        mcp_state.added_reactions,
+                        [("C_AMY", "1700001000.000100", "inbox_tray")],
+                    )
+                    create_posts_after = [
+                        r
+                        for r in kaban_state.requests
+                        if r[0] == "POST" and r[1].endswith("/cards")
+                    ]
+                    self.assertEqual(len(create_posts_after), 1)
+
+    def test_narrow_slack_writes_ignore_legacy_flags_and_respect_react_on_create_false(
+        self,
+    ) -> None:
+        kaban_state = FakeKabanState()
+        mcp_state = _FakeMcpState()
+        mcp_state.history = [
+            {"ts": "1700000500.000100", "user": "U_OWNER", "text": "Legacy flags check"}
+        ]
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            _FakeMcpServer(mcp_state) as mcp_srv,
+            FakeKabanServer(kaban_state) as kaban_srv,
+        ):
+            backend = SlackMcpBackend(mcp_srv.mcp_url, allowed_channel_id="C_AMY")
+            kaban_client = KabanClient(kaban_srv.base_url, actor="agent:inlet")
+
+            with DedupStore(Path(tmp) / "dedup.db") as store:
+                cfg_legacy = SlackAmyChannelConfig(
+                    enabled=True,
+                    backend="mcp",
+                    channel_id="C_AMY",
+                    mcp_url=mcp_srv.mcp_url,
+                    react_on_create=True,
+                    reply_in_thread=True,
+                    sync_status_reactions=True,
+                    replace_processed_emoji=True,
+                    reply_on_status_change=True,
+                    kaban_web_url="https://kaban.example.com",
+                )
+                inlet = AmyChannelInlet(
+                    cfg_legacy, backend=backend, kaban_client=kaban_client, store=store
+                )
+                s1 = inlet.run_once()
+                self.assertTrue(s1.ok)
+                self.assertEqual(s1.cards_created, 1)
+                self.assertEqual(
+                    mcp_state.added_reactions,
+                    [("C_AMY", "1700000500.000100", "inbox_tray")],
+                )
+                self.assertEqual(mcp_state.removed_reactions, [])
+                self.assertEqual(mcp_state.posted_replies, [])
+
+                # Moving card to done never triggers status-sync reactions or thread replies
+                card = next(iter(kaban_state.cards["amy"].values()))
+                kaban_client.move_card("amy", card["id"], "done")
+                s2 = inlet.run_once()
+                self.assertTrue(s2.ok)
+                self.assertEqual(
+                    mcp_state.added_reactions,
+                    [("C_AMY", "1700000500.000100", "inbox_tray")],
+                )
+                self.assertEqual(mcp_state.removed_reactions, [])
+                self.assertEqual(mcp_state.posted_replies, [])
+
+                # react_on_create=False performs zero Slack write tool calls
+                mcp_state.added_reactions.clear()
+                mcp_state.history = [
+                    {"ts": "1700000600.000100", "user": "U_OWNER", "text": "Quiet capture"}
+                ]
+                cfg_quiet = SlackAmyChannelConfig(
+                    enabled=True,
+                    backend="mcp",
+                    channel_id="C_AMY",
+                    mcp_url=mcp_srv.mcp_url,
+                    react_on_create=False,
+                    reply_in_thread=True,
+                    sync_status_reactions=True,
+                )
+                inlet_quiet = AmyChannelInlet(
+                    cfg_quiet, backend=backend, kaban_client=kaban_client, store=store
+                )
+                s_q = inlet_quiet.run_once()
+                self.assertTrue(s_q.ok)
+                self.assertEqual(s_q.cards_created, 1)
+                self.assertEqual(mcp_state.added_reactions, [])
+                self.assertEqual(mcp_state.removed_reactions, [])
+                self.assertEqual(mcp_state.posted_replies, [])
+
     def test_config_validation_and_cli_amy_channel_and_daemon(self) -> None:
         example_path = Path(__file__).resolve().parents[1] / "examples" / "inlets.toml"
         example_cfg = load_config(example_path)
         self.assertFalse(example_cfg.slack_amy_channel.enabled)
-        self.assertEqual(example_cfg.slack_amy_channel.target_board, "personal")
+        self.assertEqual(example_cfg.slack_amy_channel.target_board, "amy")
         self.assertEqual(example_cfg.slack_amy_channel.card_type, "note")
-        self.assertEqual(example_cfg.slack_amy_channel.default_lane, "backlog")
-        self.assertEqual(example_cfg.slack_amy_channel.urgent_lane, "up-next")
+        self.assertEqual(example_cfg.slack_amy_channel.default_lane, "inbox")
+        self.assertEqual(example_cfg.slack_amy_channel.effective_capture_emoji, "inbox_tray")
+        self.assertEqual(example_cfg.slack_amy_channel.max_pages, 20)
+        self.assertEqual(example_cfg.slack_amy_channel.watermark_overlap_seconds, 300)
         self.assertEqual(example_cfg.slack_amy_channel.mcp.history_tool, "conversations_history")
         self.assertEqual(validate_config(example_cfg), [])
 
@@ -1216,8 +1817,11 @@ target_board = "personal"
                 # Real run via CLI subcommand
                 self.assertEqual(main(["amy-channel", "--config", str(cfg_path), "--once"]), 0)
                 self.assertEqual(len(kaban_state.cards["personal"]), 1)
-                self.assertEqual(len(mcp_state.added_reactions), 1)
-                self.assertEqual(len(mcp_state.posted_replies), 1)
+                self.assertEqual(
+                    mcp_state.added_reactions,
+                    [("C_AMY", "1700000800.000100", "inbox_tray")],
+                )
+                self.assertEqual(mcp_state.posted_replies, [])
 
                 # Daemon `run --inlet amy_channel --once` succeeds & dedups
                 self.assertEqual(
@@ -1235,17 +1839,37 @@ target_board = "personal"
             self.assertEqual(rc_err, 2)
             self.assertIn("channel_id", err_buf.getvalue())
 
-    def test_web_api_backend_full_lifecycle_and_permalink_fallback(self) -> None:
-        kaban_state = FakeKabanState(boards={"personal": "inbox"})
+    def test_web_api_backend_capture_pagination_and_permalink_fallback(self) -> None:
+        kaban_state = FakeKabanState()
         web_state = _FakeSlackWebState()
         web_state.fail_permalink = True
-        web_state.history = [
-            {
-                "ts": "1700000900.000100",
-                "user": "U_OWNER",
-                "text": "Immediate attention: review vendor contract",
+
+        def _web_pages(params: dict[str, str]) -> dict[str, Any]:
+            if not params.get("cursor"):
+                return {
+                    "ok": True,
+                    "messages": [
+                        {
+                            "ts": "1700000900.000100",
+                            "user": "U_OWNER",
+                            "text": "Immediate attention: review vendor contract",
+                        }
+                    ],
+                    "response_metadata": {"next_cursor": "web-cur-2"},
+                }
+            return {
+                "ok": True,
+                "messages": [
+                    {
+                        "ts": "1700000850.000100",
+                        "user": "U_OWNER",
+                        "text": "Earlier web item",
+                    }
+                ],
+                "response_metadata": {"next_cursor": ""},
             }
-        ]
+
+        web_state.history_handler = _web_pages
 
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -1259,7 +1883,6 @@ target_board = "personal"
                 api_base_url=web_srv.base_url,
                 token_env="TEST_WEB_TOKEN",
                 workspace_domain="acme",
-                target_board="personal",
             )
             backend = SlackWebApiBackend(
                 "xoxb-amy-test",
@@ -1275,32 +1898,35 @@ target_board = "personal"
                     backend=backend,
                     kaban_client=kaban_client,
                     store=store,
-                    kaban_web_url=kaban_srv.base_url,
                 )
                 stats1 = inlet.run_once()
                 self.assertTrue(stats1.ok)
-                self.assertEqual(stats1.cards_created, 1)
-                card = next(iter(kaban_state.cards["personal"].values()))
-                self.assertEqual(card["lane"], "up-next")
-                self.assertEqual(card["urgency"], 3)
+                self.assertEqual(stats1.cards_created, 2)
+                by_ref = {c["external_ref"]: c for c in kaban_state.cards["amy"].values()}
+                card = by_ref["slack-amy:C_AMY:1700000900.000100"]
+                self.assertEqual(card["lane"], "inbox")
+                self.assertIsNone(card["urgency"])
                 self.assertEqual(
                     card["source"],
                     "https://acme.slack.com/archives/C_AMY/p1700000900000100",
                 )
                 self.assertEqual(
                     web_state.added_reactions,
-                    [("C_AMY", "1700000900.000100", "inbox_tray")],
+                    [
+                        ("C_AMY", "1700000850.000100", "inbox_tray"),
+                        ("C_AMY", "1700000900.000100", "inbox_tray"),
+                    ],
                 )
-                self.assertEqual(len(web_state.posted_replies), 1)
-                self.assertIn(card["id"], web_state.posted_replies[0][2])
+                self.assertEqual(web_state.posted_replies, [])
+                self.assertEqual(web_state.removed_reactions, [])
 
-                kaban_client.move_card("personal", card["id"], "done")
+                # Moving card to done never triggers status-sync writes on Web API either
+                kaban_client.move_card("amy", card["id"], "done")
                 stats2 = inlet.run_once()
                 self.assertTrue(stats2.ok)
-                self.assertIn(
-                    ("C_AMY", "1700000900.000100", "white_check_mark"),
-                    web_state.added_reactions,
-                )
+                self.assertEqual(len(web_state.added_reactions), 2)
+                self.assertEqual(web_state.posted_replies, [])
+                self.assertEqual(web_state.removed_reactions, [])
 
     def test_kaban_client_compat_fallback_for_urgency(self) -> None:
         class _UrgencyRejectingHandler(BaseHTTPRequestHandler):
@@ -1828,7 +2454,7 @@ class McpOAuthIntegrationTests(unittest.TestCase):
         ns4 = parser.parse_args(["auth", "slack-amy-channel", "logout", "--config", "inlets.toml"])
         self.assertEqual(ns4.action, "logout")
 
-        kaban_state = FakeKabanState(boards={"personal": "inbox"})
+        kaban_state = FakeKabanState(boards={"amy": "inbox"})
         oauth_state = _FakeOAuthState()
         mcp_state = _FakeMcpState()
         mcp_state.expected_token = "oauth-access-secret-1"
@@ -1864,7 +2490,7 @@ backend = "mcp"
 channel_id = "C_AMY"
 allowed_user_ids = ["U_OWNER"]
 mcp_url = "{mcp_srv.mcp_url}"
-target_board = "personal"
+target_board = "amy"
 
 [slack_amy_channel.oauth]
 token_store = "file"
@@ -1981,14 +2607,17 @@ token_store = "file"
             self.assertEqual(
                 main(["amy-channel", "--config", str(cfg_path), "--once", "--dry-run"]), 0
             )
-            self.assertEqual(kaban_state.cards["personal"], {})
+            self.assertEqual(kaban_state.cards["amy"], {})
             self.assertFalse((state_dir / "dedup.db").exists())
 
             # Real run: uses refreshed token #2, respects channel write lock
             self.assertEqual(main(["amy-channel", "--config", str(cfg_path), "--once"]), 0)
-            self.assertEqual(len(kaban_state.cards["personal"]), 1)
-            self.assertEqual(len(mcp_state.added_reactions), 1)
-            self.assertEqual(len(mcp_state.posted_replies), 1)
+            self.assertEqual(len(kaban_state.cards["amy"]), 1)
+            self.assertEqual(
+                mcp_state.added_reactions,
+                [("C_AMY", "1700001000.000100", "inbox_tray")],
+            )
+            self.assertEqual(mcp_state.posted_replies, [])
 
             # 5. logout removes stored credentials, second logout reports none
             lo1 = io.StringIO()

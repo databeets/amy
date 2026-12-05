@@ -168,11 +168,19 @@ doc_fetch_cmd = [] # Optional local Markdown scraper command, e.g. ["doc-to-md"]
 # osascript_fallback = false # Optional macOS `osascript` notification fallback when amy://notify fails
 
 # ---------------------------------------------------------------------------
-# Private #amy Drop-Channel Inlet (`amy-inlets amy-channel` / `--inlet amy_channel`)
-# Strictly locked to ONE private channel (`channel_id`); all write operations
-# (reactions + thread replies) reject any other channel with PermissionError.
-# Supports both direct Slack Web API (`backend = "web_api"`) and Streamable
-# HTTP MCP (`backend = "mcp"`) with configurable tool/argument mapping.
+# Private #amy Capture-Queue Inlet (`amy-inlets amy-channel` / `--inlet amy_channel`)
+# Strictly locked to ONE private channel (`channel_id`); writes are narrowed
+# exclusively to adding the capture acknowledgement reaction on that channel
+# (any other channel raises PermissionError).
+#
+# Dumb capture-queue architecture:
+#   - Captures every eligible message verbatim with a Slack Source Envelope
+#     into `amy` / `inbox` (`type = "note"`).
+#   - No urgency/task inference, no thread replies, no reaction removals, and
+#     no completion sync — a downstream Amy skill handles triage, task
+#     creation, and completion reactions.
+#   - Supports both direct Slack Web API (`backend = "web_api"`) and Streamable
+#     HTTP MCP (`backend = "mcp"`) with configurable tool/argument mapping.
 # ---------------------------------------------------------------------------
 
 [slack_amy_channel]
@@ -182,9 +190,11 @@ poll_interval_seconds = 30
 backend = "mcp"
 channel_id = "" # Private #amy channel ID, e.g. "C01234AMY"
 allowed_user_ids = [] # Optional allowlist of Slack user IDs, e.g. ["U01234OWNER"]
-lookback_hours = 0 # 0 = latest `history_limit` messages without oldest cutoff
+lookback_hours = 0 # 0 = latest `history_limit` messages without oldest cutoff on initial poll
 history_limit = 50
-# Optional workspace domain for fallback permalinks when chat.getPermalink is unavailable:
+max_pages = 20 # Max paginated history pages per poll (cursor or `latest` fallback)
+watermark_overlap_seconds = 300 # Lookback overlap behind persisted contiguous watermark
+# Optional workspace domain for fallback permalinks when permalink_tool / chat.getPermalink is unavailable:
 # workspace_domain = "example"
 
 # --- Web API backend settings (used when backend = "web_api") ---
@@ -197,47 +207,44 @@ mcp_url = "http://127.0.0.1:4190/slack/mcp"
 # mcp_headers = { "X-Workspace" = "default" }
 timeout_seconds = 15.0
 
-# --- Kaban routing & card creation ---
-target_board = "personal"
+# --- Kaban capture-queue routing ---
+target_board = "amy"
+default_lane = "inbox"
 card_type = "note"
-default_lane = "backlog"
-urgent_lane = "up-next"
-urgent_keywords = ["urgent", "needs attention now", "immediate attention", "asap", "p0"]
-# Source link mode: "original" (forwarded link), "amy_channel", or "both"
-source_link_mode = "original"
-fetch_original_thread = false
-# Optional web UI base URL for clickable card links in Slack replies (defaults to [kaban].url)
-# kaban_web_url = "http://127.0.0.1:4180"
 
-# --- Configurable Slack emoji & thread feedback ---
-processed_emoji = "inbox_tray"
-completed_emoji = "white_check_mark"
-discarded_emoji = "wastebasket"
+# --- Durable-capture-first Slack acknowledgement reaction ---
+capture_emoji = "inbox_tray"
 react_on_create = true
-reply_in_thread = true
-sync_status_reactions = true
-replace_processed_emoji = false
-reply_on_status_change = false
-completed_lanes = ["done", "archive"]
-discarded_lanes = ["discarded", "wont-do"]
 
 [slack_amy_channel.mcp]
-# Tool-name & argument-key mapping (supports custom/proxy/community Slack MCP servers):
+# Tool-name & argument-key mapping (supports standard JSON and formatted-text Slack MCP servers):
 history_tool = "conversations_history"
 permalink_tool = "chat_get_permalink" # Set "" to skip RPC and build fallback permalink directly
-replies_tool = "conversations_replies"
 add_reaction_tool = "reactions_add"
-remove_reaction_tool = "reactions_remove"
-reply_tool = "chat_post_message"
 channel_arg = "channel"
 oldest_arg = "oldest"
+latest_arg = "latest"
 limit_arg = "limit"
+cursor_arg = "cursor"
+response_format_arg = "response_format"
+response_format = "" # Optional format value passed to history_tool when non-empty (e.g. "detailed")
 permalink_ts_arg = "message_ts"
-replies_ts_arg = "ts"
 reaction_ts_arg = "timestamp"
 emoji_arg = "name"
-reply_thread_ts_arg = "thread_ts"
-reply_text_arg = "text"
+
+# Example mapping for formatted-text Slack MCP servers (returning formatted `messages` text):
+# history_tool = "slack_slack_read_channel"
+# add_reaction_tool = "slack_slack_add_reaction"
+# permalink_tool = ""
+# channel_arg = "channel_id"
+# oldest_arg = "oldest"
+# latest_arg = "latest"
+# limit_arg = "limit"
+# cursor_arg = "cursor"
+# response_format_arg = "response_format"
+# response_format = "detailed"
+# reaction_ts_arg = "message_ts"
+# emoji_arg = "emoji"
 
 # Optional OAuth 2.1 + PKCE settings for Streamable HTTP MCP endpoints (e.g. mcp_url = "https://mcp.example.com/mcp").
 # By default, `backend = "mcp"` automatically uses Amy's saved OAuth grant whenever no static

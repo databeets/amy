@@ -1,27 +1,25 @@
-"""Channel-locked #amy Slack drop-channel inlet with feedback and status sync."""
+"""Channel-locked #amy Slack drop-channel capture queue inlet."""
 
 from __future__ import annotations
 
-import html
+import json
 import logging
+import math
 import re
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote
 
 from amy_inlets.config import (
-    DEFAULT_AMY_URGENT_KEYWORDS,
     ConfigError,
     InletsConfig,
     SlackAmyChannelConfig,
     resolve_secret,
 )
 from amy_inlets.dedup import CardPublisher, DedupStore
-from amy_inlets.kaban_client import KabanClient, KabanError, KabanNotFoundError
-from amy_inlets.models import InletItem, InletRunStats, sanitize_single_line
+from amy_inlets.kaban_client import KabanClient
+from amy_inlets.models import InletItem, InletRunStats, sanitize_body, sanitize_single_line
 from amy_inlets.slack_backends import (
     McpAuthProvider,
     SlackBackendError,
@@ -30,348 +28,27 @@ from amy_inlets.slack_backends import (
     SlackWebApiBackend,
     has_static_authorization_header,
 )
-from amy_inlets.slack_snapshot import SlackPermalink, extract_linked_urls, parse_slack_permalink
 
 if TYPE_CHECKING:
     from amy_inlets.mcp_oauth import McpOAuthManager, OAuthTokenStore
 
 logger = logging.getLogger(__name__)
 
-_ALLOWED_SUBTYPES: frozenset[str] = frozenset({"file_share", "thread_broadcast"})
-_MRKDWN_TOKEN_RE = re.compile(r"<([^>]+)>")
-_BARE_URL_RE = re.compile(r"https?://[^\s<>\"']+")
-_SENTENCE_END_RE = re.compile(r"[.!?](?:\s+|$)")
 _SLACK_TS_RE = re.compile(r"^\d+(?:\.\d+)?$")
-_MULTI_SPACE_RE = re.compile(r"\s+")
-
-
-@dataclass(frozen=True)
-class ForwardedSlackMessage:
-    """Normalized forwarded message attachment extracted from an #amy drop post."""
-
-    url: str | None = None
-    channel_id: str | None = None
-    channel_name: str | None = None
-    message_ts: str | None = None
-    thread_ts: str | None = None
-    author: str | None = None
-    text: str = ""
-    title: str | None = None
-
-
-@dataclass(frozen=True)
-class ParsedAmyChannelMessage:
-    """Normalized owner intent, urgency classification, and forwarded Slack context."""
-
-    title: str
-    intent_text: str
-    raw_text: str
-    is_urgent: bool
-    matched_urgent_keyword: str | None
-    urgency: int
-    forwarded_messages: tuple[ForwardedSlackMessage, ...]
-    pasted_permalinks: tuple[SlackPermalink, ...]
-    primary_original_url: str | None
-    primary_original_permalink: SlackPermalink | None
-
-
-@dataclass(frozen=True)
-class AmyChannelSyncStats:
-    """Summary of one completion/discard status-sync sweep."""
-
-    checked: int = 0
-    completed: int = 0
-    discarded: int = 0
-    still_open: int = 0
-    errors: int = 0
-    error_messages: tuple[str, ...] = ()
-
-
-def _format_ts(ts_str: str) -> str:
-    try:
-        epoch = float(ts_str)
-        return datetime.fromtimestamp(epoch, tz=UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-    except (ValueError, OverflowError):
-        return ts_str
-
-
-def _render_mrkdwn_to_markdown(text: str) -> str:
-    if not text:
-        return ""
-
-    def _replace(match: re.Match[str]) -> str:
-        inner = match.group(1)
-        if "|" in inner:
-            target, label = inner.split("|", 1)
-        else:
-            target, label = inner, ""
-
-        if target.startswith("@"):
-            return f"@{label.strip() or target[1:]}"
-        if target.startswith("#"):
-            return f"#{label.strip() or target[1:]}"
-        if target.startswith("!"):
-            return f"@{label.strip() or target[1:]}"
-        if target.startswith(("http://", "https://")):
-            clean_url = html.unescape(target).strip()
-            clean_label = html.unescape(label).strip()
-            if clean_label and clean_label != clean_url:
-                return f"[{clean_label}]({clean_url})"
-            return clean_url
-        if target.startswith("mailto:"):
-            return label.strip() or target[len("mailto:") :]
-        return match.group(0)
-
-    return html.unescape(_MRKDWN_TOKEN_RE.sub(_replace, text))
-
-
-def _strip_mrkdwn_urls_for_title(text: str) -> str:
-    if not text:
-        return ""
-
-    def _replace(match: re.Match[str]) -> str:
-        inner = match.group(1)
-        if "|" in inner:
-            target, label = inner.split("|", 1)
-        else:
-            target, label = inner, ""
-
-        if target.startswith("@"):
-            return f"@{label.strip() or target[1:]}"
-        if target.startswith("#"):
-            return f"#{label.strip() or target[1:]}"
-        if target.startswith("!"):
-            return f"@{label.strip() or target[1:]}"
-        if target.startswith(("http://", "https://")):
-            clean_label = html.unescape(label).strip()
-            if clean_label and not clean_label.startswith(("http://", "https://")):
-                return clean_label
-            return ""
-        if target.startswith("mailto:"):
-            return label.strip() or target[len("mailto:") :]
-        return match.group(0)
-
-    without_tokens = html.unescape(_MRKDWN_TOKEN_RE.sub(_replace, text))
-
-    def _strip_bare_slack_url(match: re.Match[str]) -> str:
-        candidate = match.group(0).rstrip(".,;:!?'\")]}")
-        try:
-            parse_slack_permalink(candidate)
-            return ""
-        except ValueError:
-            return match.group(0)
-
-    return _BARE_URL_RE.sub(_strip_bare_slack_url, without_tokens)
-
-
-def _strip_urls_for_urgency(text: str) -> str:
-    no_tokens = _MRKDWN_TOKEN_RE.sub(
-        lambda m: "" if m.group(1).startswith(("http://", "https://")) else m.group(0),
-        text,
-    )
-    no_bare = _BARE_URL_RE.sub("", no_tokens)
-    return _MULTI_SPACE_RE.sub(" ", html.unescape(no_bare)).strip()
-
-
-def _first_sentence_or_line(text: str, *, max_len: int = 100) -> str:
-    for raw_line in text.splitlines():
-        line = _MULTI_SPACE_RE.sub(" ", raw_line).strip()
-        if not line:
-            continue
-        if len(line) > max_len:
-            for match in _SENTENCE_END_RE.finditer(line):
-                end_pos = match.start() + 1
-                if 15 <= end_pos <= max_len:
-                    return line[:end_pos].strip()
-        return sanitize_single_line(line, max_len=max_len, fallback="")
-    return ""
-
-
-def _detect_urgent_keyword(
-    owner_text: str,
-    urgent_keywords: Sequence[str],
-) -> str | None:
-    cleaned = _strip_urls_for_urgency(owner_text)
-    if not cleaned:
-        return None
-    for kw in urgent_keywords:
-        kw_clean = kw.strip()
-        if not kw_clean:
-            continue
-        parts = [re.escape(part) for part in kw_clean.split()]
-        pattern = re.compile(r"(?<!\w)" + r"\s+".join(parts) + r"(?!\w)", re.IGNORECASE)
-        if pattern.search(cleaned):
-            return kw_clean
-    return None
-
-
-def _parse_optional_permalink(raw_url: str | None) -> SlackPermalink | None:
-    if not raw_url:
-        return None
-    try:
-        return parse_slack_permalink(raw_url)
-    except ValueError:
-        return None
-
-
-def _extract_forwarded_attachments(msg: Mapping[str, Any]) -> tuple[ForwardedSlackMessage, ...]:
-    raw_attachments = msg.get("attachments")
-    if not isinstance(raw_attachments, list):
-        return ()
-
-    forwarded: list[ForwardedSlackMessage] = []
-    for att in raw_attachments:
-        if not isinstance(att, Mapping):
-            continue
-        url: str | None = None
-        for key in ("from_url", "original_url", "title_link"):
-            candidate = att.get(key)
-            if isinstance(candidate, str) and candidate.strip():
-                cleaned = html.unescape(candidate.strip().strip("<>"))
-                if cleaned.startswith(("http://", "https://")):
-                    url = cleaned
-                    break
-
-        parsed_perm = _parse_optional_permalink(url)
-        raw_ch = att.get("channel_id")
-        channel_id = (
-            parsed_perm.channel_id
-            if parsed_perm is not None
-            else (str(raw_ch).strip() if isinstance(raw_ch, str) and raw_ch.strip() else None)
-        )
-        raw_ts = att.get("ts")
-        message_ts = (
-            parsed_perm.message_ts
-            if parsed_perm is not None
-            else (str(raw_ts).strip() if isinstance(raw_ts, str) and raw_ts.strip() else None)
-        )
-        raw_thread_ts = att.get("thread_ts")
-        thread_ts = (
-            parsed_perm.thread_ts
-            if parsed_perm is not None and parsed_perm.thread_ts
-            else (
-                str(raw_thread_ts).strip()
-                if isinstance(raw_thread_ts, str) and raw_thread_ts.strip()
-                else None
-            )
-        )
-
-        raw_ch_name = att.get("channel_name")
-        channel_name = (
-            str(raw_ch_name).strip().lstrip("#")
-            if isinstance(raw_ch_name, str) and raw_ch_name.strip()
-            else None
-        )
-        author: str | None = None
-        for key in ("author_name", "author_subname", "author_id", "service_name"):
-            val = att.get(key)
-            if isinstance(val, str) and val.strip():
-                author = val.strip()
-                break
-
-        raw_att_text = att.get("text")
-        if not isinstance(raw_att_text, str) or not raw_att_text.strip():
-            raw_att_text = att.get("fallback")
-        att_text = (
-            _render_mrkdwn_to_markdown(raw_att_text).strip()
-            if isinstance(raw_att_text, str)
-            else ""
-        )
-        raw_title = att.get("title")
-        att_title = (
-            _render_mrkdwn_to_markdown(raw_title).strip()
-            if isinstance(raw_title, str) and raw_title.strip()
-            else None
-        )
-
-        if not (url or att_text or att_title):
-            continue
-
-        forwarded.append(
-            ForwardedSlackMessage(
-                url=url,
-                channel_id=channel_id,
-                channel_name=channel_name,
-                message_ts=message_ts,
-                thread_ts=thread_ts,
-                author=author,
-                text=att_text,
-                title=att_title,
-            )
-        )
-    return tuple(forwarded)
-
-
-def parse_amy_channel_message(
-    msg: Mapping[str, Any],
-    *,
-    urgent_keywords: Sequence[str] = DEFAULT_AMY_URGENT_KEYWORDS,
-) -> ParsedAmyChannelMessage:
-    """Parse an #amy Slack message into owner intent, urgency, and forwarded context."""
-    raw_text = str(msg.get("text") or "")
-    intent_text = _render_mrkdwn_to_markdown(raw_text).strip()
-
-    forwarded = _extract_forwarded_attachments(msg)
-    seen_urls: set[str] = {f.url for f in forwarded if f.url}
-
-    pasted_permalinks: list[SlackPermalink] = []
-    for url in extract_linked_urls(raw_text):
-        perm = _parse_optional_permalink(url)
-        if perm is not None and perm.url not in seen_urls:
-            seen_urls.add(perm.url)
-            pasted_permalinks.append(perm)
-
-    matched_kw = _detect_urgent_keyword(raw_text, urgent_keywords)
-    is_urgent = matched_kw is not None
-    urgency = 3 if is_urgent else 1
-
-    title = _first_sentence_or_line(_strip_mrkdwn_urls_for_title(raw_text), max_len=100)
-    if not title and forwarded:
-        first_fwd = forwarded[0]
-        if first_fwd.title:
-            title = _first_sentence_or_line(first_fwd.title, max_len=100)
-        if not title and first_fwd.text:
-            title = _first_sentence_or_line(first_fwd.text, max_len=100)
-    if not title and pasted_permalinks:
-        title = f"Slack message ({pasted_permalinks[0].channel_id})"
-    if not title:
-        title = "#amy drop item"
-
-    primary_original_url: str | None = None
-    primary_original_permalink: SlackPermalink | None = None
-
-    for fwd in forwarded:
-        if fwd.url and primary_original_url is None:
-            primary_original_url = fwd.url
-        perm = _parse_optional_permalink(fwd.url)
-        if perm is None and fwd.channel_id and fwd.message_ts:
-            perm = SlackPermalink(
-                url=fwd.url or "",
-                workspace="",
-                channel_id=fwd.channel_id,
-                message_ts=fwd.message_ts,
-                thread_ts=fwd.thread_ts,
-            )
-        if perm is not None and primary_original_permalink is None:
-            primary_original_permalink = perm
-
-    if primary_original_url is None and pasted_permalinks:
-        primary_original_url = pasted_permalinks[0].url
-    if primary_original_permalink is None and pasted_permalinks:
-        primary_original_permalink = pasted_permalinks[0]
-
-    return ParsedAmyChannelMessage(
-        title=title,
-        intent_text=intent_text,
-        raw_text=raw_text,
-        is_urgent=is_urgent,
-        matched_urgent_keyword=matched_kw,
-        urgency=urgency,
-        forwarded_messages=forwarded,
-        pasted_permalinks=tuple(pasted_permalinks),
-        primary_original_url=primary_original_url,
-        primary_original_permalink=primary_original_permalink,
-    )
+_DISALLOWED_SUBTYPES: frozenset[str] = frozenset(
+    {
+        "channel_join",
+        "channel_leave",
+        "channel_topic",
+        "channel_purpose",
+        "channel_name",
+        "channel_archive",
+        "channel_unarchive",
+        "pinned_item",
+        "unpinned_item",
+        "bot_message",
+    }
+)
 
 
 def build_amy_channel_oauth_manager(
@@ -479,14 +156,116 @@ def build_amy_channel_backend(
     raise ConfigError(f"unsupported slack_amy_channel.backend {config.backend!r}")
 
 
-def build_kaban_card_url(base_web_url: str, board: str, card_id: str) -> str:
-    """Build a clickable Kaban web UI card URL (`/boards/<board>/cards/<id>`)."""
-    root = base_web_url.rstrip("/")
-    return f"{root}/boards/{quote(board, safe='')}/cards/{quote(card_id, safe='')}"
+def _ts_sort_key(msg: Mapping[str, Any]) -> tuple[int, float, str]:
+    raw_ts = str(msg.get("ts") or "").strip()
+    if _SLACK_TS_RE.fullmatch(raw_ts):
+        return (0, float(raw_ts), raw_ts)
+    return (1, 0.0, raw_ts)
+
+
+def _format_attachment_verbatim(idx: int, att: Mapping[str, Any]) -> str:
+    lines: list[str] = [f"### Attachment {idx}"]
+    meta_keys = (
+        "title",
+        "author_name",
+        "author_subname",
+        "author_id",
+        "service_name",
+        "channel_name",
+        "channel_id",
+        "ts",
+        "thread_ts",
+        "from_url",
+        "original_url",
+        "title_link",
+    )
+    has_content = False
+    for key in meta_keys:
+        val = att.get(key)
+        if isinstance(val, str) and val.strip():
+            cleaned = sanitize_single_line(val, max_len=2048, fallback="")
+            if cleaned:
+                lines.append(f"- **{key}**: {cleaned}")
+                has_content = True
+
+    raw_fields = att.get("fields")
+    if isinstance(raw_fields, list):
+        for fld in raw_fields:
+            if not isinstance(fld, Mapping):
+                continue
+            f_title = sanitize_single_line(str(fld.get("title") or ""), max_len=240, fallback="")
+            f_val = str(fld.get("value") or "").strip()
+            if f_title and f_val:
+                lines.append(f"- **{f_title}**: {f_val}")
+                has_content = True
+            elif f_val:
+                lines.append(f_val)
+                has_content = True
+
+    pretext = att.get("pretext")
+    if isinstance(pretext, str) and pretext.strip():
+        lines.append("")
+        lines.append(pretext)
+        has_content = True
+
+    att_text = att.get("text")
+    att_fallback = att.get("fallback")
+    if isinstance(att_text, str) and att_text.strip():
+        lines.append("")
+        lines.append(att_text)
+        has_content = True
+    elif isinstance(att_fallback, str) and att_fallback.strip():
+        lines.append("")
+        lines.append(att_fallback)
+        has_content = True
+
+    if not has_content:
+        lines.append(json.dumps(dict(att), ensure_ascii=False))
+    return "\n".join(lines)
+
+
+def _format_file_verbatim(idx: int, file_obj: Mapping[str, Any]) -> str:
+    lines: list[str] = [f"### File {idx}"]
+    has_content = False
+    for key in ("title", "name", "mimetype", "permalink", "url_private"):
+        val = file_obj.get(key)
+        if isinstance(val, str) and val.strip():
+            cleaned = sanitize_single_line(val, max_len=2048, fallback="")
+            if cleaned:
+                lines.append(f"- **{key}**: {cleaned}")
+                has_content = True
+    if not has_content:
+        lines.append(json.dumps(dict(file_obj), ensure_ascii=False))
+    return "\n".join(lines)
+
+
+def _extract_blocks_verbatim(blocks: list[Any]) -> str:
+    parts: list[str] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, Mapping):
+            text_val = node.get("text")
+            if isinstance(text_val, str) and text_val.strip():
+                parts.append(text_val)
+            elif isinstance(text_val, Mapping):
+                _walk(text_val)
+            for key in ("elements", "fields"):
+                sub = node.get(key)
+                if isinstance(sub, list):
+                    for item in sub:
+                        _walk(item)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    _walk(blocks)
+    if parts:
+        return "\n".join(parts)
+    return json.dumps(blocks, ensure_ascii=False)
 
 
 class AmyChannelInlet:
-    """Channel-locked #amy drop-channel inlet with emoji/thread feedback and status sync."""
+    """Channel-locked #amy Slack capture queue inlet."""
 
     name = "amy_channel"
 
@@ -507,7 +286,12 @@ class AmyChannelInlet:
             "/"
         ) or None
         self.poll_interval_seconds = config.poll_interval_seconds
-        self.last_sync_stats: AmyChannelSyncStats | None = None
+
+    def _watermark_key(self) -> str:
+        return f"amy_channel:watermark:{self.config.channel_id}"
+
+    def _dedup_key(self, message_ts: str) -> str:
+        return f"slack-amy:{self.config.channel_id}:{message_ts}"
 
     def _assert_locked_channel(self, channel_id: str) -> None:
         allowed = self.config.channel_id.strip()
@@ -532,213 +316,246 @@ class AmyChannelInlet:
                 names.add(name)
         return names
 
-    def _is_eligible_message(self, msg: Mapping[str, Any], *, store: DedupStore | None) -> bool:
+    def _has_capture_emoji(self, msg: Mapping[str, Any]) -> bool:
+        capture_emoji = self.config.effective_capture_emoji
+        return bool(capture_emoji and capture_emoji in self._reaction_names(msg))
+
+    def _is_capturable_source(self, msg: Mapping[str, Any]) -> bool:
         ts = str(msg.get("ts") or "").strip()
         if not ts:
             return False
-
         if msg.get("bot_id"):
             return False
-
         subtype = msg.get("subtype")
-        if subtype is not None and subtype not in _ALLOWED_SUBTYPES:
+        if isinstance(subtype, str) and subtype.strip() in _DISALLOWED_SUBTYPES:
             return False
-
-        thread_ts = str(msg.get("thread_ts") or "").strip()
-        if thread_ts and thread_ts != ts:
-            return False
-
         if self.config.allowed_user_ids:
             user_id = str(msg.get("user") or "").strip()
             if user_id not in self.config.allowed_user_ids:
                 return False
+        return True
 
-        skip_emojis = {
-            e
-            for e in (
-                self.config.processed_emoji.strip(": ").strip(),
-                self.config.completed_emoji.strip(": ").strip(),
-                self.config.discarded_emoji.strip(": ").strip(),
-            )
-            if e
-        }
-        if self._reaction_names(msg) & skip_emojis:
+    def _is_eligible_message(self, msg: Mapping[str, Any], *, store: DedupStore | None) -> bool:
+        if not self._is_capturable_source(msg):
             return False
-
-        dedup_key = f"slack-amy:{self.config.channel_id}:{ts}"
+        if self._has_capture_emoji(msg):
+            return False
+        ts = str(msg.get("ts") or "").strip()
+        dedup_key = self._dedup_key(ts)
         return not (store is not None and store.has(dedup_key))
 
-    def _fetch_eligible_messages(
-        self,
-        *,
-        now: datetime | None,
-        store: DedupStore | None,
-    ) -> list[dict[str, Any]]:
-        if not self.config.channel_id.strip():
-            raise ConfigError("slack_amy_channel.channel_id must not be empty")
+    def _read_watermark(self, store: DedupStore | None) -> float | None:
+        if store is None:
+            return None
+        raw = store.get_state(self._watermark_key())
+        if raw is None:
+            return None
+        try:
+            val = float(raw.strip())
+        except ValueError:
+            logger.warning("Ignoring non-numeric watermark %r for %s", raw, self._watermark_key())
+            return None
+        return val if math.isfinite(val) else None
 
-        oldest: str | None = None
+    def _compute_oldest(self, *, now: datetime | None, watermark: float | None) -> str | None:
+        if watermark is not None:
+            return f"{max(0.0, watermark - self.config.watermark_overlap_seconds):.6f}"
         if self.config.lookback_hours > 0:
             current = now if now is not None else datetime.now(UTC)
             oldest_dt = current - timedelta(hours=self.config.lookback_hours)
-            oldest = f"{oldest_dt.timestamp():.6f}"
+            return f"{oldest_dt.timestamp():.6f}"
+        return None
 
-        history = self.backend.get_channel_history(
-            self.config.channel_id,
-            oldest=oldest,
-            limit=self.config.history_limit,
-        )
-        eligible = [m for m in history if self._is_eligible_message(m, store=store)]
-        eligible.sort(
-            key=lambda m: (
-                (
-                    0,
-                    float(str(m.get("ts") or "0")),
-                )
-                if _SLACK_TS_RE.fullmatch(str(m.get("ts") or ""))
-                else (1, 0.0)
+    def _fetch_history_messages(self, *, oldest: str | None) -> list[dict[str, Any]]:
+        if not self.config.channel_id.strip():
+            raise ConfigError("slack_amy_channel.channel_id must not be empty")
+
+        messages_by_ts: dict[str, dict[str, Any]] = {}
+        get_page = getattr(self.backend, "get_channel_history_page", None)
+
+        if not callable(get_page):
+            history = self.backend.get_channel_history(
+                self.config.channel_id,
+                oldest=oldest,
+                limit=self.config.history_limit,
             )
-        )
-        return eligible
+            for msg in history:
+                ts_str = str(msg.get("ts") or "").strip()
+                if ts_str and ts_str not in messages_by_ts:
+                    messages_by_ts[ts_str] = dict(msg)
+        else:
+            cursor: str | None = None
+            latest: str | None = None
+            seen_cursors: set[str] = set()
+            prev_min_ts: float | None = None
+            oldest_num = float(oldest) if oldest is not None else None
+            max_pages = max(1, self.config.max_pages)
+
+            for _ in range(max_pages):
+                page = get_page(
+                    self.config.channel_id,
+                    oldest=oldest,
+                    latest=latest,
+                    cursor=cursor,
+                    limit=self.config.history_limit,
+                )
+                page_min_ts: float | None = None
+                page_min_ts_str: str | None = None
+                for msg in page.messages:
+                    ts_str = str(msg.get("ts") or "").strip()
+                    if not ts_str:
+                        continue
+                    if ts_str not in messages_by_ts:
+                        messages_by_ts[ts_str] = dict(msg)
+                    if _SLACK_TS_RE.fullmatch(ts_str):
+                        num_ts = float(ts_str)
+                        if page_min_ts is None or num_ts < page_min_ts:
+                            page_min_ts = num_ts
+                            page_min_ts_str = ts_str
+
+                next_cursor = (
+                    page.next_cursor.strip()
+                    if isinstance(page.next_cursor, str) and page.next_cursor.strip()
+                    else None
+                )
+                if next_cursor is not None:
+                    if next_cursor in seen_cursors:
+                        break
+                    seen_cursors.add(next_cursor)
+                    cursor = next_cursor
+                    continue
+
+                if page.has_more and page.messages:
+                    if page_min_ts is None or page_min_ts_str is None:
+                        break
+                    if prev_min_ts is not None and page_min_ts >= prev_min_ts:
+                        break
+                    if oldest_num is not None and page_min_ts <= oldest_num:
+                        break
+                    prev_min_ts = page_min_ts
+                    latest = page_min_ts_str
+                    cursor = None
+                    continue
+
+                break
+
+        sorted_msgs = list(messages_by_ts.values())
+        sorted_msgs.sort(key=_ts_sort_key)
+        return sorted_msgs
+
+    def _resolve_permalink(self, msg: Mapping[str, Any], ts: str) -> str | None:
+        raw_perm = msg.get("permalink")
+        if isinstance(raw_perm, str) and raw_perm.strip():
+            return raw_perm.strip()
+        try:
+            fetched = self.backend.get_permalink(self.config.channel_id, ts)
+        except (SlackBackendError, OSError, TimeoutError) as exc:
+            logger.warning(
+                "Failed to fetch permalink for %s/%s (%s); falling back",
+                self.config.channel_id,
+                ts,
+                exc,
+            )
+            return None
+        cleaned = fetched.strip() if isinstance(fetched, str) else ""
+        return cleaned or None
+
+    def _build_title(self, msg: Mapping[str, Any], ts: str) -> str:
+        raw_text = str(msg.get("text") or "")
+        for raw_line in raw_text.splitlines():
+            candidate = sanitize_single_line(raw_line, max_len=120, fallback="")
+            if candidate:
+                return candidate
+        return f"Slack capture ({self.config.channel_id} {ts})"
+
+    def _build_message_snapshot(self, msg: Mapping[str, Any]) -> str:
+        sections: list[str] = []
+        raw_text = str(msg.get("text") or "")
+        clean_text = sanitize_body(raw_text)
+        if clean_text:
+            sections.append(clean_text)
+
+        raw_attachments = msg.get("attachments")
+        if isinstance(raw_attachments, list):
+            for idx, att in enumerate(raw_attachments, start=1):
+                if isinstance(att, Mapping):
+                    sections.append(_format_attachment_verbatim(idx, att))
+
+        raw_files = msg.get("files")
+        if isinstance(raw_files, list):
+            for idx, file_obj in enumerate(raw_files, start=1):
+                if isinstance(file_obj, Mapping):
+                    sections.append(_format_file_verbatim(idx, file_obj))
+
+        if not sections:
+            raw_blocks = msg.get("blocks")
+            if isinstance(raw_blocks, list) and raw_blocks:
+                block_text = sanitize_body(_extract_blocks_verbatim(raw_blocks))
+                if block_text:
+                    sections.append(block_text)
+
+        if not sections:
+            return "_(empty message)_"
+        return sanitize_body("\n\n".join(sections))
 
     def _build_body(
         self,
         *,
         msg: Mapping[str, Any],
-        parsed: ParsedAmyChannelMessage,
-        amy_permalink: str,
-        original_url: str | None,
-        thread_replies: Sequence[Mapping[str, Any]],
+        ts: str,
+        permalink: str | None,
     ) -> str:
-        ts = str(msg.get("ts") or "")
-        user_id = str(msg.get("user") or "unknown")
-        lane = self.config.urgent_lane if parsed.is_urgent else self.config.default_lane
-        priority_label = (
-            f"Urgent (`{lane}`, urgency=3, matched={parsed.matched_urgent_keyword!r})"
-            if parsed.is_urgent
-            else f"Backlog (`{lane}`, urgency=1)"
+        author_id = str(msg.get("user") or msg.get("author_id") or "").strip() or "unknown"
+        raw_author_name = msg.get("author_name")
+        author_name = (
+            sanitize_single_line(raw_author_name, max_len=200, fallback="")
+            if isinstance(raw_author_name, str) and raw_author_name.strip()
+            else ""
         )
+        thread_ts = str(msg.get("thread_ts") or "").strip()
 
         lines: list[str] = [
-            "## Intent",
-            parsed.intent_text or "_(No owner comment provided.)_",
-            "",
-            f"- **Channel**: `{self.config.channel_id}` (`ts={ts}`)",
-            f"- **Author**: `{user_id}`",
-            f"- **Priority**: {priority_label}",
+            "## Slack Source Envelope",
+            f"- **channel_id**: `{self.config.channel_id}`",
+            f"- **message_ts**: `{ts}`",
+            f"- **author_id**: `{author_id}`",
         ]
+        if author_name:
+            lines.append(f"- **author_name**: `{author_name}`")
+        if thread_ts:
+            lines.append(f"- **thread_ts**: `{thread_ts}`")
+        if permalink:
+            lines.append(f"- **permalink**: {permalink}")
 
-        if parsed.forwarded_messages:
-            lines.extend(["", "## Forwarded Message"])
-            for idx, fwd in enumerate(parsed.forwarded_messages):
-                if idx > 0:
-                    lines.append("")
-                if fwd.title:
-                    lines.append(f"- **Title**: {fwd.title}")
-                if fwd.author:
-                    lines.append(f"- **Author**: {fwd.author}")
-                if fwd.channel_name and fwd.channel_id:
-                    lines.append(f"- **Channel**: #{fwd.channel_name} (`{fwd.channel_id}`)")
-                elif fwd.channel_name:
-                    lines.append(f"- **Channel**: #{fwd.channel_name}")
-                elif fwd.channel_id:
-                    lines.append(f"- **Channel**: `{fwd.channel_id}`")
-                if fwd.message_ts:
-                    lines.append(
-                        f"- **Timestamp**: `{_format_ts(fwd.message_ts)}` (`ts={fwd.message_ts}`)"
-                    )
-                if fwd.url:
-                    lines.append(f"- **Original Link**: {fwd.url}")
-                if fwd.text:
-                    lines.append("")
-                    for body_line in fwd.text.splitlines():
-                        lines.append(f"> {body_line}" if body_line.strip() else ">")
-
-        if thread_replies:
-            lines.extend(["", "## Original Thread"])
-            for reply in thread_replies[:30]:
-                r_user = str(reply.get("user") or reply.get("bot_id") or "unknown")
-                r_ts = str(reply.get("ts") or "")
-                r_text = _render_mrkdwn_to_markdown(str(reply.get("text") or "")).strip()
-                lines.append(f"- **{r_user}** (`{_format_ts(r_ts)}`, `ts={r_ts}`):")
-                if r_text:
-                    for r_line in r_text.splitlines():
-                        lines.append(f"  > {r_line}" if r_line.strip() else "  >")
-                else:
-                    lines.append("  > _(empty message)_")
-
-        lines.extend(["", "## Links"])
-        if original_url:
-            lines.append(f"- **Original Message**: {original_url}")
-        lines.append(f"- **#amy Message**: {amy_permalink}")
-        for perm in parsed.pasted_permalinks:
-            if perm.url != original_url and perm.url != amy_permalink:
-                lines.append(f"- **Referenced Slack Link**: {perm.url}")
-
-        return "\n".join(lines).strip()
+        snapshot = self._build_message_snapshot(msg)
+        lines.extend(["", "## Message Snapshot", snapshot])
+        return sanitize_body("\n".join(lines))
 
     def _message_to_item(self, msg: Mapping[str, Any]) -> tuple[InletItem, str]:
         ts = str(msg.get("ts") or "").strip()
-        parsed = parse_amy_channel_message(msg, urgent_keywords=self.config.urgent_keywords)
-        amy_permalink = self.backend.get_permalink(self.config.channel_id, ts)
-
-        original_url = parsed.primary_original_url
-        if (
-            not original_url
-            and parsed.primary_original_permalink is not None
-            and parsed.primary_original_permalink.channel_id
-            and parsed.primary_original_permalink.message_ts
-        ):
-            original_url = self.backend.get_permalink(
-                parsed.primary_original_permalink.channel_id,
-                parsed.primary_original_permalink.message_ts,
-            )
-
-        thread_replies: list[dict[str, Any]] = []
-        if self.config.fetch_original_thread and parsed.primary_original_permalink is not None:
-            perm = parsed.primary_original_permalink
-            try:
-                thread_replies = self.backend.get_thread_replies(
-                    perm.channel_id, perm.effective_thread_ts
-                )
-            except (SlackBackendError, OSError, TimeoutError) as exc:
-                logger.warning(
-                    "Failed to fetch original thread replies for %s/%s: %s",
-                    perm.channel_id,
-                    perm.effective_thread_ts,
-                    exc,
-                )
-
-        if self.config.source_link_mode == "amy_channel":
-            source_url = amy_permalink
-        else:
-            # Both "original" and "both" prefer original permalink with #amy fallback
-            source_url = original_url or amy_permalink
-
-        target_lane = self.config.urgent_lane if parsed.is_urgent else self.config.default_lane
-        body = self._build_body(
-            msg=msg,
-            parsed=parsed,
-            amy_permalink=amy_permalink,
-            original_url=original_url,
-            thread_replies=thread_replies,
-        )
+        permalink = self._resolve_permalink(msg, ts)
+        title = self._build_title(msg, ts)
+        body = self._build_body(msg=msg, ts=ts, permalink=permalink)
+        source = permalink or f"slack://{self.config.channel_id}/{ts}"
         item = InletItem(
-            external_ref=f"slack-amy:{self.config.channel_id}:{ts}",
+            external_ref=self._dedup_key(ts),
             board=self.config.target_board,
-            lane=target_lane,
-            title=parsed.title,
+            lane=self.config.default_lane,
+            title=title,
             body=body,
-            source=source_url,
+            source=source,
             type=self.config.card_type,
-            urgency=parsed.urgency,
+            urgency=None,
             inlet=self.name,
         )
         return item, ts
 
     def poll(self, now: datetime | None = None) -> list[InletItem]:
         """Collect unprocessed #amy messages as normalized InletItems (read-only)."""
-        eligible = self._fetch_eligible_messages(now=now, store=self.store)
+        watermark = self._read_watermark(self.store)
+        oldest = self._compute_oldest(now=now, watermark=watermark)
+        history = self._fetch_history_messages(oldest=oldest)
+        eligible = [m for m in history if self._is_eligible_message(m, store=self.store)]
         return [self._message_to_item(msg)[0] for msg in eligible]
 
     def _safe_add_reaction(self, channel_id: str, message_ts: str, emoji: str) -> bool:
@@ -758,149 +575,6 @@ class AmyChannelInlet:
             )
             return False
 
-    def _safe_remove_reaction(self, channel_id: str, message_ts: str, emoji: str) -> bool:
-        self._assert_locked_channel(channel_id)
-        try:
-            self.backend.remove_reaction(channel_id, message_ts, emoji)
-            return True
-        except PermissionError:
-            raise
-        except Exception as exc:
-            logger.warning(
-                "Failed to remove :%s: reaction on %s/%s: %s",
-                emoji.strip(":"),
-                channel_id,
-                message_ts,
-                exc,
-            )
-            return False
-
-    def _safe_post_reply(self, channel_id: str, thread_ts: str, text: str) -> bool:
-        self._assert_locked_channel(channel_id)
-        try:
-            self.backend.post_thread_reply(channel_id, thread_ts, text)
-            return True
-        except PermissionError:
-            raise
-        except Exception as exc:
-            logger.warning(
-                "Failed to post thread reply in %s/%s: %s",
-                channel_id,
-                thread_ts,
-                exc,
-            )
-            return False
-
-    def sync_card_statuses(
-        self,
-        *,
-        kaban_client: KabanClient | None = None,
-        store: DedupStore | None = None,
-        dry_run: bool = False,
-    ) -> AmyChannelSyncStats:
-        """Sync completion/discarded Kaban card states back to #amy Slack reactions."""
-        if not self.config.sync_status_reactions or dry_run:
-            return AmyChannelSyncStats()
-
-        client = kaban_client or self.kaban_client
-        active_store = store or self.store
-        if client is None or active_store is None:
-            raise RuntimeError("kaban_client and store are required for sync_card_statuses")
-
-        completed_lanes = {lane.strip() for lane in self.config.completed_lanes if lane.strip()}
-        discarded_lanes = {lane.strip() for lane in self.config.discarded_lanes if lane.strip()}
-
-        open_cards = [
-            card
-            for card in active_store.list_tracked_cards(status="open")
-            if card.channel_id == self.config.channel_id
-        ]
-
-        checked = 0
-        completed = 0
-        discarded = 0
-        still_open = 0
-        errors = 0
-        error_messages: list[str] = []
-
-        for tracked in open_cards:
-            checked += 1
-            new_status: str | None = None
-            current_lane: str | None = None
-
-            try:
-                card = client.get_card(tracked.board, tracked.card_id)
-                current_lane = str(card.get("lane") or "").strip()
-                if current_lane in completed_lanes:
-                    new_status = "completed"
-                elif current_lane in discarded_lanes:
-                    new_status = "discarded"
-                else:
-                    still_open += 1
-                    continue
-            except KabanNotFoundError:
-                new_status = "discarded"
-            except (KabanError, TimeoutError, OSError) as exc:
-                errors += 1
-                error_messages.append(f"{tracked.board}/{tracked.card_id}: {exc}")
-                logger.warning(
-                    "Status sync failed fetching %s/%s: %s",
-                    tracked.board,
-                    tracked.card_id,
-                    exc,
-                )
-                continue
-
-            emoji = (
-                self.config.completed_emoji
-                if new_status == "completed"
-                else self.config.discarded_emoji
-            )
-            added = self._safe_add_reaction(tracked.channel_id, tracked.message_ts, emoji)
-            if not added:
-                errors += 1
-                error_messages.append(
-                    f"{tracked.dedup_key}: failed to add :{emoji}: reaction on Slack"
-                )
-                continue
-
-            if self.config.replace_processed_emoji:
-                self._safe_remove_reaction(
-                    tracked.channel_id, tracked.message_ts, self.config.processed_emoji
-                )
-
-            if self.config.reply_on_status_change:
-                if new_status == "completed":
-                    msg_text = (
-                        f"Card **{tracked.card_id}** on `{tracked.board}` "
-                        f"moved to `{current_lane}` (completed)."
-                    )
-                elif current_lane:
-                    msg_text = (
-                        f"Card **{tracked.card_id}** on `{tracked.board}` "
-                        f"moved to `{current_lane}` (discarded)."
-                    )
-                else:
-                    msg_text = (
-                        f"Card **{tracked.card_id}** on `{tracked.board}` was deleted (discarded)."
-                    )
-                self._safe_post_reply(tracked.channel_id, tracked.message_ts, msg_text)
-
-            active_store.update_tracked_card_status(tracked.dedup_key, new_status)
-            if new_status == "completed":
-                completed += 1
-            else:
-                discarded += 1
-
-        return AmyChannelSyncStats(
-            checked=checked,
-            completed=completed,
-            discarded=discarded,
-            still_open=still_open,
-            errors=errors,
-            error_messages=tuple(error_messages),
-        )
-
     def run_once(
         self,
         *,
@@ -908,24 +582,26 @@ class AmyChannelInlet:
         dry_run: bool | None = None,
         now: datetime | None = None,
     ) -> InletRunStats:
-        """Ingest new #amy messages into Kaban, send feedback, and sync card statuses."""
+        """Capture #amy messages into Kaban, persist watermarks, and ack with emoji."""
         if publisher is not None:
-            active_publisher = publisher
             is_dry_run = publisher.dry_run if dry_run is None else dry_run
-            active_client = publisher.client
             active_store = publisher.store
+            if is_dry_run and not publisher.dry_run:
+                active_publisher = CardPublisher(publisher.client, active_store, dry_run=True)
+            else:
+                active_publisher = publisher
         else:
             if self.kaban_client is None or self.store is None:
                 raise RuntimeError("AmyChannelInlet requires kaban_client and store (or publisher)")
             is_dry_run = bool(dry_run)
-            active_client = self.kaban_client
             active_store = self.store
-            active_publisher = CardPublisher(active_client, active_store, dry_run=is_dry_run)
+            active_publisher = CardPublisher(self.kaban_client, active_store, dry_run=is_dry_run)
 
-        base_web_url = self.kaban_web_url or active_client.base_url
-        eligible = self._fetch_eligible_messages(now=now, store=active_store)
+        if not self.config.channel_id.strip():
+            raise ConfigError("slack_amy_channel.channel_id must not be empty")
 
-        items_seen = len(eligible)
+        capture_emoji = self.config.effective_capture_emoji
+        items_seen = 0
         cards_created = 0
         cards_skipped_local = 0
         cards_skipped_remote = 0
@@ -933,72 +609,123 @@ class AmyChannelInlet:
         errors = 0
         error_messages: list[str] = []
 
-        for msg in eligible:
+        if not is_dry_run and self.config.react_on_create:
+            pending_acks = active_store.list_pending_capture_acks(
+                channel_id=self.config.channel_id
+            )
+            for ack in pending_acks:
+                if self._safe_add_reaction(ack.channel_id, ack.message_ts, ack.ack_emoji):
+                    active_store.mark_capture_acked(ack.dedup_key)
+                else:
+                    errors += 1
+                    error_messages.append(
+                        f"{ack.dedup_key}: failed to add :{ack.ack_emoji.strip(':')}: reaction"
+                    )
+
+        existing_wm = self._read_watermark(active_store)
+        oldest = self._compute_oldest(now=now, watermark=existing_wm)
+        messages = self._fetch_history_messages(oldest=oldest)
+
+        contiguous_ok = True
+        highest_contiguous_ts: str | None = None
+        highest_contiguous_num: float | None = None
+
+        def _advance_contiguous(ts_val: str) -> None:
+            nonlocal highest_contiguous_ts, highest_contiguous_num
+            if contiguous_ok and _SLACK_TS_RE.fullmatch(ts_val):
+                num_val = float(ts_val)
+                if highest_contiguous_num is None or num_val >= highest_contiguous_num:
+                    highest_contiguous_ts = ts_val
+                    highest_contiguous_num = num_val
+
+        for msg in messages:
+            msg_ts = str(msg.get("ts") or "").strip()
+            if not self._is_capturable_source(msg):
+                if msg_ts:
+                    _advance_contiguous(msg_ts)
+                continue
+
+            dedup_key = self._dedup_key(msg_ts)
+            has_emoji = self._has_capture_emoji(msg)
+            if has_emoji:
+                if (
+                    not is_dry_run
+                    and active_store.get_capture_ack(dedup_key) is not None
+                    and not active_store.is_capture_acked(dedup_key)
+                ):
+                    active_store.mark_capture_acked(dedup_key)
+                _advance_contiguous(msg_ts)
+                continue
+
+            if active_store.has(dedup_key) and (
+                active_store.is_capture_acked(dedup_key)
+                or active_store.get_capture_ack(dedup_key) is not None
+                or not self.config.react_on_create
+            ):
+                _advance_contiguous(msg_ts)
+                continue
+
+            items_seen += 1
             item, msg_ts = self._message_to_item(msg)
-            batch_stats = active_publisher.publish_batch(self.name, [item])
-            cards_created += batch_stats.cards_created
-            cards_skipped_local += batch_stats.cards_skipped_local
-            cards_skipped_remote += batch_stats.cards_skipped_remote
-            dry_run_would_create += batch_stats.dry_run_would_create
-            errors += batch_stats.errors
-            if batch_stats.error:
-                error_messages.append(batch_stats.error)
+            res = active_publisher.publish(item, inlet_name=self.name)
 
             if is_dry_run:
+                if res.outcome == "dry_run":
+                    dry_run_would_create += 1
+                elif res.outcome == "skipped_local":
+                    cards_skipped_local += 1
+                elif res.outcome == "skipped_remote":
+                    cards_skipped_remote += 1
+                elif res.outcome == "error":
+                    errors += 1
+                    if res.error:
+                        error_messages.append(res.error)
                 continue
 
-            seen = active_store.get(item.external_ref)
-            card_id = seen.card_id if seen is not None else None
+            if res.outcome == "error":
+                errors += 1
+                if res.error:
+                    error_messages.append(res.error)
+                contiguous_ok = False
+                continue
 
-            if batch_stats.cards_skipped_remote == 1 and card_id:
-                if active_store.get_tracked_card(item.external_ref) is None:
-                    active_store.track_card(
-                        dedup_key=item.external_ref,
-                        channel_id=self.config.channel_id,
-                        message_ts=msg_ts,
-                        board=item.board,
-                        card_id=card_id,
-                        status="open",
+            if res.outcome == "created":
+                cards_created += 1
+            elif res.outcome == "skipped_remote":
+                cards_skipped_remote += 1
+            elif res.outcome == "skipped_local":
+                cards_skipped_local += 1
+
+            if res.outcome in ("created", "skipped_remote", "skipped_local"):
+                _advance_contiguous(msg_ts)
+                already_acked = active_store.is_capture_acked(dedup_key)
+                if not already_acked:
+                    active_store.record_capture_ack(
+                        dedup_key,
+                        self.config.channel_id,
+                        msg_ts,
+                        item.board,
+                        res.card_id or "",
+                        capture_emoji,
                     )
-                continue
+                if has_emoji:
+                    active_store.mark_capture_acked(dedup_key)
+                elif self.config.react_on_create and not already_acked:
+                    if self._safe_add_reaction(self.config.channel_id, msg_ts, capture_emoji):
+                        active_store.mark_capture_acked(dedup_key)
+                    else:
+                        errors += 1
+                        error_messages.append(
+                            f"{dedup_key}: failed to add :{capture_emoji}: reaction"
+                        )
 
-            if batch_stats.cards_created != 1 or not card_id:
-                continue
-
-            active_store.track_card(
-                dedup_key=item.external_ref,
-                channel_id=self.config.channel_id,
-                message_ts=msg_ts,
-                board=item.board,
-                card_id=card_id,
-                status="open",
-            )
-
-            if self.config.react_on_create:
-                self._safe_add_reaction(
-                    self.config.channel_id,
-                    msg_ts,
-                    self.config.processed_emoji,
-                )
-
-            if self.config.reply_in_thread:
-                lane_label = item.lane or self.config.default_lane
-                card_url = build_kaban_card_url(base_web_url, item.board, card_id)
-                reply_text = (
-                    f"Created Kaban card **{card_id}** on `{item.board}` "
-                    f"(`{lane_label}`): {item.title}\nLink: {card_url}"
-                )
-                self._safe_post_reply(self.config.channel_id, msg_ts, reply_text)
-
-        sync_stats = self.sync_card_statuses(
-            kaban_client=active_client,
-            store=active_store,
-            dry_run=is_dry_run,
-        )
-        self.last_sync_stats = sync_stats
-        if sync_stats.errors > 0:
-            errors += sync_stats.errors
-            error_messages.extend(sync_stats.error_messages)
+        if (
+            not is_dry_run
+            and highest_contiguous_ts is not None
+            and highest_contiguous_num is not None
+        ):
+            if existing_wm is None or highest_contiguous_num > existing_wm:
+                active_store.set_state(self._watermark_key(), highest_contiguous_ts)
 
         summary_error: str | None = None
         if errors > 0:
@@ -1045,12 +772,7 @@ def build_amy_channel_inlet(
 
 __all__ = [
     "AmyChannelInlet",
-    "AmyChannelSyncStats",
-    "ForwardedSlackMessage",
-    "ParsedAmyChannelMessage",
     "build_amy_channel_backend",
     "build_amy_channel_inlet",
     "build_amy_channel_oauth_manager",
-    "build_kaban_card_url",
-    "parse_amy_channel_message",
 ]

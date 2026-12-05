@@ -7,7 +7,7 @@ import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from amy_inlets.kaban_client import KabanClient, KabanError, KabanUnreachableError
 from amy_inlets.models import InletItem, InletRunStats, sanitize_body, sanitize_single_line
@@ -15,6 +15,7 @@ from amy_inlets.models import InletItem, InletRunStats, sanitize_body, sanitize_
 logger = logging.getLogger(__name__)
 
 VALID_TRACKED_CARD_STATUSES: frozenset[str] = frozenset({"open", "completed", "discarded"})
+PublishOutcome = Literal["created", "skipped_local", "skipped_remote", "dry_run", "error"]
 
 
 def _utc_now_iso() -> str:
@@ -43,6 +44,30 @@ class TrackedCard:
     status: str
     created_at: str
     updated_at: str
+
+
+@dataclass(frozen=True)
+class CaptureAck:
+    """Durable capture and Slack reaction-acknowledgement state for an #amy message."""
+
+    dedup_key: str
+    channel_id: str
+    message_ts: str
+    board: str
+    card_id: str
+    ack_emoji: str
+    acked_at: str | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class PublishResult:
+    """Outcome of publishing a single InletItem through CardPublisher."""
+
+    outcome: PublishOutcome
+    card_id: str | None = None
+    error: str | None = None
 
 
 class DedupStore:
@@ -110,6 +135,30 @@ class DedupStore:
                     board TEXT NOT NULL,
                     card_id TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'open',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS inlet_state (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS capture_acks (
+                    dedup_key TEXT PRIMARY KEY,
+                    channel_id TEXT NOT NULL,
+                    message_ts TEXT NOT NULL,
+                    board TEXT NOT NULL,
+                    card_id TEXT NOT NULL,
+                    ack_emoji TEXT NOT NULL,
+                    acked_at TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 )
@@ -412,6 +461,175 @@ class DedupStore:
                 (status, ts, dedup_key),
             )
 
+    def get_state(self, key: str) -> str | None:
+        """Read a persisted key-value state entry, returning None if missing."""
+        if self._conn is None:
+            return None
+        try:
+            row = self._conn.execute(
+                "SELECT value FROM inlet_state WHERE key = ?",
+                (key,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return str(row["value"]) if row is not None else None
+
+    def set_state(self, key: str, value: str, *, updated_at: str | None = None) -> None:
+        """Persist or update a key-value state entry."""
+        if self.read_only or self._conn is None:
+            raise RuntimeError("cannot write to read-only DedupStore")
+        ts = updated_at or _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO inlet_state (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                (key, value, ts),
+            )
+
+    @staticmethod
+    def _row_to_capture_ack(row: sqlite3.Row) -> CaptureAck:
+        return CaptureAck(
+            dedup_key=row["dedup_key"],
+            channel_id=row["channel_id"],
+            message_ts=row["message_ts"],
+            board=row["board"],
+            card_id=row["card_id"],
+            ack_emoji=row["ack_emoji"],
+            acked_at=row["acked_at"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    def record_capture_ack(
+        self,
+        dedup_key: str,
+        channel_id: str,
+        message_ts: str,
+        board: str,
+        card_id: str,
+        ack_emoji: str,
+        *,
+        acked_at: str | None = None,
+    ) -> None:
+        """Record or update a durable capture ack entry without clearing existing acked_at."""
+        if self.read_only or self._conn is None:
+            raise RuntimeError("cannot write to read-only DedupStore")
+        now_ts = _utc_now_iso()
+        with self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO capture_acks (
+                    dedup_key, channel_id, message_ts, board, card_id,
+                    ack_emoji, acked_at, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(dedup_key) DO UPDATE SET
+                    channel_id = excluded.channel_id,
+                    message_ts = excluded.message_ts,
+                    board = excluded.board,
+                    card_id = CASE
+                        WHEN excluded.card_id != '' THEN excluded.card_id
+                        ELSE capture_acks.card_id
+                    END,
+                    ack_emoji = excluded.ack_emoji,
+                    acked_at = COALESCE(excluded.acked_at, capture_acks.acked_at),
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    dedup_key,
+                    channel_id,
+                    message_ts,
+                    board,
+                    card_id,
+                    ack_emoji,
+                    acked_at,
+                    now_ts,
+                    now_ts,
+                ),
+            )
+
+    def mark_capture_acked(self, dedup_key: str, *, acked_at: str | None = None) -> bool:
+        """Mark an existing capture_acks row as acknowledged and return True if found."""
+        if self.read_only or self._conn is None:
+            raise RuntimeError("cannot write to read-only DedupStore")
+        ts = acked_at or _utc_now_iso()
+        with self._conn:
+            cur = self._conn.execute(
+                """
+                UPDATE capture_acks
+                SET acked_at = COALESCE(acked_at, ?),
+                    updated_at = ?
+                WHERE dedup_key = ?
+                """,
+                (ts, ts, dedup_key),
+            )
+        return cur.rowcount > 0
+
+    def get_capture_ack(self, dedup_key: str) -> CaptureAck | None:
+        """Fetch a single capture ack record by dedup_key."""
+        if self._conn is None:
+            return None
+        try:
+            row = self._conn.execute(
+                """
+                SELECT dedup_key, channel_id, message_ts, board, card_id,
+                       ack_emoji, acked_at, created_at, updated_at
+                FROM capture_acks WHERE dedup_key = ?
+                """,
+                (dedup_key,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return self._row_to_capture_ack(row) if row is not None else None
+
+    def is_capture_acked(self, dedup_key: str) -> bool:
+        """Return True when dedup_key has a non-NULL acked_at in capture_acks."""
+        if self._conn is None:
+            return False
+        try:
+            row = self._conn.execute(
+                "SELECT 1 FROM capture_acks WHERE dedup_key = ? AND acked_at IS NOT NULL",
+                (dedup_key,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return False
+        return row is not None
+
+    def list_pending_capture_acks(self, *, channel_id: str | None = None) -> list[CaptureAck]:
+        """List capture_acks rows waiting for Slack acknowledgement in chronological order."""
+        if self._conn is None:
+            return []
+        try:
+            if channel_id is None:
+                rows = self._conn.execute(
+                    """
+                    SELECT dedup_key, channel_id, message_ts, board, card_id,
+                           ack_emoji, acked_at, created_at, updated_at
+                    FROM capture_acks
+                    WHERE acked_at IS NULL
+                    ORDER BY CAST(message_ts AS REAL) ASC, message_ts ASC
+                    """
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT dedup_key, channel_id, message_ts, board, card_id,
+                           ack_emoji, acked_at, created_at, updated_at
+                    FROM capture_acks
+                    WHERE acked_at IS NULL AND channel_id = ?
+                    ORDER BY CAST(message_ts AS REAL) ASC, message_ts ASC
+                    """,
+                    (channel_id,),
+                ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        return [self._row_to_capture_ack(row) for row in rows]
+
 
 class CardPublisher:
     """Publishes InletItems idempotently using local SQLite + remote board dedup."""
@@ -454,6 +672,117 @@ class CardPublisher:
             self._board_ref_cache[board] = refs
         return self._board_ref_cache[board]
 
+    def publish(self, item: InletItem, *, inlet_name: str | None = None) -> PublishResult:
+        """Publish a single InletItem idempotently and return its structured PublishResult."""
+        resolved_inlet = inlet_name or item.inlet or "unknown"
+        if not item.external_ref:
+            logger.warning(
+                "Skipping item from %s without external_ref: %s", resolved_inlet, item.title
+            )
+            return PublishResult(outcome="error", error=f"{resolved_inlet}: missing external_ref")
+
+        existing_local = self.store.get(item.external_ref)
+        if existing_local is not None:
+            logger.debug("Local dedup skip: %s", item.external_ref)
+            return PublishResult(outcome="skipped_local", card_id=existing_local.card_id)
+
+        try:
+            remote_refs = self._remote_refs_for_board(item.board)
+            existing = remote_refs.get(item.external_ref)
+            if existing is not None:
+                remote_card_id = str(existing["id"]) if existing.get("id") else None
+                logger.info(
+                    "Remote dedup skip (%s): %s already exists as %s on board %s",
+                    resolved_inlet,
+                    item.external_ref,
+                    existing.get("id"),
+                    item.board,
+                )
+                if not self.dry_run:
+                    self.store.record(
+                        item.external_ref,
+                        item.board,
+                        remote_card_id,
+                        resolved_inlet,
+                        sanitize_single_line(item.title),
+                    )
+                return PublishResult(outcome="skipped_remote", card_id=remote_card_id)
+
+            title = sanitize_single_line(item.title)
+            body = sanitize_body(item.body)
+            source = (
+                sanitize_single_line(item.source, max_len=2048, fallback="")
+                if item.source
+                else None
+            )
+            if source == "":
+                source = None
+
+            if self.dry_run:
+                logger.info(
+                    "[DRY-RUN] Would create card board=%s lane=%s type=%s "
+                    "external_ref=%s due_date=%s title=%r",
+                    item.board,
+                    item.lane or "<start>",
+                    item.type or "<default>",
+                    item.external_ref,
+                    item.due_date or "-",
+                    title,
+                )
+                # Keep remote cache updated in memory so duplicates within the same dry-run
+                # batch are also caught cleanly.
+                remote_refs[item.external_ref] = {
+                    "id": "dry-run",
+                    "external_ref": item.external_ref,
+                }
+                return PublishResult(outcome="dry_run")
+
+            card = self.client.create_card(
+                item.board,
+                title,
+                body=body,
+                lane=item.lane,
+                type=item.type,
+                goal=item.goal,
+                impact=item.impact,
+                urgency=item.urgency,
+                source=source,
+                repo=item.repo,
+                change=item.change,
+                external_ref=item.external_ref,
+                start_date=item.start_date,
+                due_date=item.due_date,
+                parent_id=item.parent_id,
+            )
+        except (KabanError, TimeoutError, OSError) as exc:
+            logger.warning(
+                "Failed to publish card for %s (board=%s lane=%s external_ref=%s): %s",
+                resolved_inlet,
+                item.board,
+                item.lane or "<start>",
+                item.external_ref,
+                exc,
+            )
+            return PublishResult(outcome="error", error=f"{item.external_ref}: {exc}")
+
+        card_id = str(card["id"]) if card.get("id") else None
+        remote_refs[item.external_ref] = card
+        self.store.record(
+            item.external_ref,
+            item.board,
+            card_id,
+            resolved_inlet,
+            title,
+        )
+        logger.info(
+            "Created card %s on board=%s lane=%s external_ref=%s",
+            card.get("id"),
+            item.board,
+            card.get("lane"),
+            item.external_ref,
+        )
+        return PublishResult(outcome="created", card_id=card_id)
+
     def publish_batch(self, inlet_name: str, items: list[InletItem]) -> InletRunStats:
         created = 0
         skipped_local = 0
@@ -469,109 +798,19 @@ class CardPublisher:
                 )
                 continue
 
-            if self.store.has(item.external_ref):
+            res = self.publish(item, inlet_name=inlet_name)
+            if res.outcome == "created":
+                created += 1
+            elif res.outcome == "skipped_local":
                 skipped_local += 1
-                logger.debug("Local dedup skip: %s", item.external_ref)
-                continue
-
-            try:
-                remote_refs = self._remote_refs_for_board(item.board)
-                existing = remote_refs.get(item.external_ref)
-                if existing is not None:
-                    skipped_remote += 1
-                    logger.info(
-                        "Remote dedup skip (%s): %s already exists as %s on board %s",
-                        inlet_name,
-                        item.external_ref,
-                        existing.get("id"),
-                        item.board,
-                    )
-                    if not self.dry_run:
-                        self.store.record(
-                            item.external_ref,
-                            item.board,
-                            str(existing["id"]) if existing.get("id") else None,
-                            inlet_name,
-                            sanitize_single_line(item.title),
-                        )
-                    continue
-
-                title = sanitize_single_line(item.title)
-                body = sanitize_body(item.body)
-                source = (
-                    sanitize_single_line(item.source, max_len=2048, fallback="")
-                    if item.source
-                    else None
-                )
-                if source == "":
-                    source = None
-
-                if self.dry_run:
-                    would_create += 1
-                    logger.info(
-                        "[DRY-RUN] Would create card board=%s lane=%s type=%s "
-                        "external_ref=%s due_date=%s title=%r",
-                        item.board,
-                        item.lane or "<start>",
-                        item.type or "<default>",
-                        item.external_ref,
-                        item.due_date or "-",
-                        title,
-                    )
-                    # Keep remote cache updated in memory so duplicates within the same dry-run
-                    # batch are also caught cleanly.
-                    remote_refs[item.external_ref] = {
-                        "id": "dry-run",
-                        "external_ref": item.external_ref,
-                    }
-                    continue
-
-                card = self.client.create_card(
-                    item.board,
-                    title,
-                    body=body,
-                    lane=item.lane,
-                    type=item.type,
-                    goal=item.goal,
-                    impact=item.impact,
-                    urgency=item.urgency,
-                    source=source,
-                    repo=item.repo,
-                    change=item.change,
-                    external_ref=item.external_ref,
-                    start_date=item.start_date,
-                    due_date=item.due_date,
-                    parent_id=item.parent_id,
-                )
-            except (KabanError, TimeoutError, OSError) as exc:
+            elif res.outcome == "skipped_remote":
+                skipped_remote += 1
+            elif res.outcome == "dry_run":
+                would_create += 1
+            elif res.outcome == "error":
                 errors += 1
-                error_messages.append(f"{item.external_ref}: {exc}")
-                logger.warning(
-                    "Failed to publish card for %s (board=%s lane=%s external_ref=%s): %s",
-                    inlet_name,
-                    item.board,
-                    item.lane or "<start>",
-                    item.external_ref,
-                    exc,
-                )
-                continue
-
-            remote_refs[item.external_ref] = card
-            self.store.record(
-                item.external_ref,
-                item.board,
-                str(card["id"]) if card.get("id") else None,
-                inlet_name,
-                title,
-            )
-            created += 1
-            logger.info(
-                "Created card %s on board=%s lane=%s external_ref=%s",
-                card.get("id"),
-                item.board,
-                card.get("lane"),
-                item.external_ref,
-            )
+                if res.error:
+                    error_messages.append(res.error)
 
         summary_error: str | None = None
         if errors > 0:

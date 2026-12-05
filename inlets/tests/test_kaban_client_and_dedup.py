@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
-from amy_inlets.dedup import CardPublisher, DedupStore
+from amy_inlets.dedup import CardPublisher, DedupStore, PublishResult
 from amy_inlets.kaban_client import KabanClient, KabanRefusedError
 from amy_inlets.models import InletItem
 from tests.fake_kaban import FakeKabanServer, FakeKabanState
@@ -258,6 +259,202 @@ class KabanClientAndDedupTests(unittest.TestCase):
                 self.assertEqual(stats2.cards_created, 1)
                 self.assertFalse(store.has("timeout:1"))
                 self.assertTrue(store.has("good:3"))
+
+    def test_inlet_state_and_capture_acks_lifecycle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "dedup.db"
+            with DedupStore(db_path) as store:
+                # inlet_state round-trip & update
+                self.assertIsNone(store.get_state("amy_channel:watermark:C_AMY"))
+                store.set_state(
+                    "amy_channel:watermark:C_AMY",
+                    "1700001000.000100",
+                    updated_at="2026-12-05T10:00:00Z",
+                )
+                self.assertEqual(
+                    store.get_state("amy_channel:watermark:C_AMY"),
+                    "1700001000.000100",
+                )
+                store.set_state("amy_channel:watermark:C_AMY", "1700001020.000100")
+                self.assertEqual(
+                    store.get_state("amy_channel:watermark:C_AMY"),
+                    "1700001020.000100",
+                )
+
+                # capture_acks: insert out of chronological order, verify pending order
+                k2 = "slack-amy:C_AMY:1700001020.000100"
+                k1 = "slack-amy:C_AMY:1700001010.000100"
+                k_other = "slack-amy:C_OTHER:1700001005.000100"
+                store.record_capture_ack(
+                    k2, "C_AMY", "1700001020.000100", "amy", "task-0002", "inbox_tray"
+                )
+                store.record_capture_ack(
+                    k1, "C_AMY", "1700001010.000100", "amy", "task-0001", "inbox_tray"
+                )
+                store.record_capture_ack(
+                    k_other, "C_OTHER", "1700001005.000100", "amy", "task-0003", "inbox_tray"
+                )
+
+                self.assertFalse(store.is_capture_acked(k1))
+                ack1 = store.get_capture_ack(k1)
+                self.assertIsNotNone(ack1)
+                assert ack1 is not None
+                self.assertIsNone(ack1.acked_at)
+                self.assertEqual(ack1.card_id, "task-0001")
+
+                pending_amy = store.list_pending_capture_acks(channel_id="C_AMY")
+                self.assertEqual([a.dedup_key for a in pending_amy], [k1, k2])
+                pending_all = store.list_pending_capture_acks()
+                self.assertEqual([a.dedup_key for a in pending_all], [k_other, k1, k2])
+
+                # mark_capture_acked preserves original acked_at on repeat calls
+                self.assertTrue(store.mark_capture_acked(k1, acked_at="2026-12-05T10:01:00Z"))
+                self.assertFalse(store.mark_capture_acked("slack-amy:C_AMY:missing"))
+                self.assertTrue(store.is_capture_acked(k1))
+                self.assertFalse(store.is_capture_acked(k2))
+                self.assertTrue(store.mark_capture_acked(k1, acked_at="2099-01-01T00:00:00Z"))
+                ack1_after = store.get_capture_ack(k1)
+                assert ack1_after is not None
+                self.assertEqual(ack1_after.acked_at, "2026-12-05T10:01:00Z")
+
+                # record_capture_ack preserves existing acked_at & non-empty card_id
+                store.record_capture_ack(
+                    k1, "C_AMY", "1700001010.000100", "amy", "", "inbox_tray"
+                )
+                ack1_preserved = store.get_capture_ack(k1)
+                assert ack1_preserved is not None
+                self.assertEqual(ack1_preserved.acked_at, "2026-12-05T10:01:00Z")
+                self.assertEqual(ack1_preserved.card_id, "task-0001")
+                self.assertEqual(
+                    [a.dedup_key for a in store.list_pending_capture_acks(channel_id="C_AMY")],
+                    [k2],
+                )
+
+            with DedupStore(db_path, read_only=True) as ro_store:
+                self.assertEqual(
+                    ro_store.get_state("amy_channel:watermark:C_AMY"),
+                    "1700001020.000100",
+                )
+                self.assertTrue(ro_store.is_capture_acked(k1))
+                with self.assertRaises(RuntimeError):
+                    ro_store.set_state("k", "v")
+                with self.assertRaises(RuntimeError):
+                    ro_store.record_capture_ack(
+                        k2, "C_AMY", "1700001020.000100", "amy", "task-0002", "inbox_tray"
+                    )
+                with self.assertRaises(RuntimeError):
+                    ro_store.mark_capture_acked(k2)
+
+    def test_pre_migration_read_only_db_graceful_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy_db = Path(tmp) / "legacy.db"
+            conn = sqlite3.connect(str(legacy_db))
+            try:
+                with conn:
+                    conn.execute(
+                        """
+                        CREATE TABLE seen_refs (
+                            external_ref TEXT PRIMARY KEY,
+                            board TEXT NOT NULL,
+                            card_id TEXT,
+                            inlet TEXT NOT NULL,
+                            title TEXT NOT NULL DEFAULT '',
+                            created_at TEXT NOT NULL
+                        )
+                        """
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO seen_refs (
+                            external_ref, board, card_id, inlet, title, created_at
+                        )
+                        VALUES (
+                            'legacy:1', 'amy', 'task-0001', 'amy_channel',
+                            'Old', '2026-12-01T00:00:00Z'
+                        )
+                        """
+                    )
+            finally:
+                conn.close()
+
+            with DedupStore(legacy_db, read_only=True) as ro_store:
+                self.assertTrue(ro_store.has("legacy:1"))
+                self.assertIsNone(ro_store.get_state("amy_channel:watermark:C_AMY"))
+                self.assertIsNone(ro_store.get_capture_ack("legacy:1"))
+                self.assertFalse(ro_store.is_capture_acked("legacy:1"))
+                self.assertEqual(ro_store.list_pending_capture_acks(channel_id="C_AMY"), [])
+                self.assertIsNone(ro_store.get_tracked_card("legacy:1"))
+                self.assertEqual(ro_store.list_tracked_cards(), [])
+
+            missing_db = Path(tmp) / "missing.db"
+            with DedupStore(missing_db, read_only=True) as missing_store:
+                self.assertIsNone(missing_store.get_state("k"))
+                self.assertIsNone(missing_store.get_capture_ack("k"))
+                self.assertFalse(missing_store.is_capture_acked("k"))
+                self.assertEqual(missing_store.list_pending_capture_acks(), [])
+
+    def test_card_publisher_publish_outcomes(self) -> None:
+        state = FakeKabanState(refused_refs={"bad:ref": (409, "conflict")})
+        with tempfile.TemporaryDirectory() as tmp, FakeKabanServer(state) as srv:
+            client = KabanClient(srv.base_url, actor="agent:inlet")
+            db_path = Path(tmp) / "dedup.db"
+            item = InletItem(
+                external_ref="slack-amy:C_AMY:1700001000.000100",
+                board="amy",
+                lane="inbox",
+                title="Capture test",
+                body="Body",
+                inlet="amy_channel",
+            )
+            missing_ref = InletItem(
+                external_ref="",
+                board="amy",
+                lane="inbox",
+                title="Missing ref",
+                inlet="amy_channel",
+            )
+            bad_item = InletItem(
+                external_ref="bad:ref",
+                board="amy",
+                lane="inbox",
+                title="Refused",
+                inlet="amy_channel",
+            )
+
+            with DedupStore(db_path, read_only=True) as ro_store:
+                dry_pub = CardPublisher(client, ro_store, dry_run=True)
+                dry_res = dry_pub.publish(item)
+                self.assertEqual(dry_res, PublishResult(outcome="dry_run"))
+                self.assertEqual(client.list_cards("amy"), [])
+
+            with DedupStore(db_path) as store:
+                pub = CardPublisher(client, store)
+                err_missing = pub.publish(missing_ref)
+                self.assertEqual(err_missing.outcome, "error")
+                self.assertIn("missing external_ref", err_missing.error or "")
+
+                err_refused = pub.publish(bad_item)
+                self.assertEqual(err_refused.outcome, "error")
+                self.assertIn("bad:ref", err_refused.error or "")
+
+                created_res = pub.publish(item)
+                self.assertEqual(created_res, PublishResult(outcome="created", card_id="task-0001"))
+
+                skipped_local = pub.publish(item)
+                self.assertEqual(
+                    skipped_local,
+                    PublishResult(outcome="skipped_local", card_id="task-0001"),
+                )
+
+            db_path.unlink()
+            with DedupStore(db_path) as fresh_store:
+                pub2 = CardPublisher(client, fresh_store)
+                skipped_remote = pub2.publish(item)
+                self.assertEqual(
+                    skipped_remote,
+                    PublishResult(outcome="skipped_remote", card_id="task-0001"),
+                )
+                self.assertTrue(fresh_store.has(item.external_ref))
 
 
 if __name__ == "__main__":

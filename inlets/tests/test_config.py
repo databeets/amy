@@ -18,6 +18,7 @@ from amy_inlets.config import (
     SlackAmyChannelConfig,
     SlackConfig,
     SlackMcpOAuthConfig,
+    SlackMcpToolsConfig,
     SlackRouteRule,
     load_config,
     parse_config_dict,
@@ -432,6 +433,139 @@ token_file = "tokens/mcp-oauth.json"
             "slack_amy_channel.oauth: client_secret_env/client_secret_cmd requires client_id",
             "\n".join(validate_config(cmd_without_cid)),
         )
+
+    def test_slack_amy_channel_defaults_legacy_compat_and_validation(self) -> None:
+        default_cfg = SlackAmyChannelConfig()
+        parsed_empty = parse_config_dict({})
+        for ac in (default_cfg, parsed_empty.slack_amy_channel):
+            self.assertEqual(ac.target_board, "amy")
+            self.assertEqual(ac.default_lane, "inbox")
+            self.assertEqual(ac.card_type, "note")
+            self.assertIsNone(ac.capture_emoji)
+            self.assertEqual(ac.effective_capture_emoji, "inbox_tray")
+            self.assertEqual(ac.max_pages, 20)
+            self.assertEqual(ac.watermark_overlap_seconds, 300)
+            self.assertFalse(ac.reply_in_thread)
+            self.assertFalse(ac.sync_status_reactions)
+            self.assertFalse(ac.replace_processed_emoji)
+            self.assertFalse(ac.reply_on_status_change)
+            self.assertEqual(ac.mcp.cursor_arg, "cursor")
+            self.assertEqual(ac.mcp.latest_arg, "latest")
+            self.assertEqual(ac.mcp.response_format_arg, "response_format")
+            self.assertEqual(ac.mcp.response_format, "")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "inlets.toml"
+            p.write_text(
+                """
+[slack_amy_channel]
+enabled = true
+backend = "mcp"
+channel_id = "C_AMY"
+mcp_url = "https://mcp.example.com/mcp"
+capture_emoji = ":bookmark:"
+max_pages = 5
+watermark_overlap_seconds = 60
+urgent_lane = "up-next"
+urgent_keywords = ["urgent", "p0"]
+source_link_mode = "both"
+fetch_original_thread = true
+kaban_web_url = "https://kaban.example.com"
+processed_emoji = ":inbox_tray:"
+completed_emoji = ":white_check_mark:"
+discarded_emoji = ":wastebasket:"
+reply_in_thread = true
+sync_status_reactions = true
+replace_processed_emoji = true
+reply_on_status_change = true
+completed_lanes = ["done"]
+discarded_lanes = ["wont-do"]
+
+[slack_amy_channel.mcp]
+history_tool = "slack_slack_read_channel"
+add_reaction_tool = "slack_slack_add_reaction"
+channel_arg = "channel_id"
+reaction_ts_arg = "message_ts"
+emoji_arg = "emoji"
+cursor_arg = "page_cursor"
+latest_arg = "before_ts"
+response_format_arg = "output_format"
+response_format = "json"
+permalink_tool = ""
+""",
+                encoding="utf-8",
+            )
+            cfg = load_config(p)
+            ac = cfg.slack_amy_channel
+            self.assertEqual(ac.capture_emoji, "bookmark")
+            self.assertEqual(ac.effective_capture_emoji, "bookmark")
+            self.assertEqual(ac.max_pages, 5)
+            self.assertEqual(ac.watermark_overlap_seconds, 60)
+            self.assertEqual(ac.mcp.history_tool, "slack_slack_read_channel")
+            self.assertEqual(ac.mcp.add_reaction_tool, "slack_slack_add_reaction")
+            self.assertEqual(ac.mcp.channel_arg, "channel_id")
+            self.assertEqual(ac.mcp.reaction_ts_arg, "message_ts")
+            self.assertEqual(ac.mcp.emoji_arg, "emoji")
+            self.assertEqual(ac.mcp.cursor_arg, "page_cursor")
+            self.assertEqual(ac.mcp.latest_arg, "before_ts")
+            self.assertEqual(ac.mcp.response_format_arg, "output_format")
+            self.assertEqual(ac.mcp.response_format, "json")
+            self.assertEqual(ac.mcp.permalink_tool, "")
+            self.assertEqual(validate_config(cfg), [])
+
+            # Legacy processed_emoji remains effective fallback when capture_emoji is omitted
+            p_legacy = Path(tmp) / "legacy.toml"
+            p_legacy.write_text(
+                """
+[slack_amy_channel]
+enabled = true
+backend = "mcp"
+channel_id = "C_AMY"
+mcp_url = "https://mcp.example.com/mcp"
+processed_emoji = ":eyes:"
+watermark_overlap_seconds = 0
+""",
+                encoding="utf-8",
+            )
+            legacy_cfg = load_config(p_legacy)
+            self.assertIsNone(legacy_cfg.slack_amy_channel.capture_emoji)
+            self.assertEqual(legacy_cfg.slack_amy_channel.effective_capture_emoji, "eyes")
+            self.assertEqual(legacy_cfg.slack_amy_channel.watermark_overlap_seconds, 0)
+            self.assertEqual(validate_config(legacy_cfg), [])
+
+        bad_cfg = InletsConfig(
+            slack_amy_channel=SlackAmyChannelConfig(
+                enabled=True,
+                backend="mcp",
+                channel_id="C_AMY",
+                mcp_url="https://mcp.example.com/mcp",
+                capture_emoji=" : ",
+                max_pages=0,
+                watermark_overlap_seconds=-1,
+                mcp=SlackMcpToolsConfig(
+                    cursor_arg="",
+                    latest_arg=" ",
+                    response_format_arg="",
+                ),
+            )
+        )
+        errors = "\n".join(validate_config(bad_cfg))
+        self.assertIn("slack_amy_channel.capture_emoji:", errors)
+        self.assertIn("slack_amy_channel.max_pages:", errors)
+        self.assertIn("slack_amy_channel.watermark_overlap_seconds:", errors)
+        self.assertIn("slack_amy_channel.mcp.cursor_arg:", errors)
+        self.assertIn("slack_amy_channel.mcp.latest_arg:", errors)
+        self.assertIn("slack_amy_channel.mcp.response_format_arg:", errors)
+
+        bool_cfg = InletsConfig(
+            slack_amy_channel=SlackAmyChannelConfig(
+                max_pages=True,  # type: ignore[arg-type]
+                watermark_overlap_seconds=False,  # type: ignore[arg-type]
+            )
+        )
+        bool_errors = "\n".join(validate_config(bool_cfg))
+        self.assertIn("slack_amy_channel.max_pages:", bool_errors)
+        self.assertIn("slack_amy_channel.watermark_overlap_seconds:", bool_errors)
 
 
 if __name__ == "__main__":
