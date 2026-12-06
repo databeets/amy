@@ -32,11 +32,13 @@ create_board() {
   fi
 }
 
-create_board personal "Personal Work"
-create_board amy "Amy Chief of Staff"
-create_board reviews "Design & PR Reviews"
-create_board writing "Technical Writing & ADRs"
-create_board incidents "Incident Synthesis & Audits"
-create_board projects "Projects & Milestones"
+create_board personal "tasks"
+create_board amy "👩‍💻 amy"
+create_board reviews "read"
+create_board writing "write"
+create_board incidents "inc"
+create_board projects "proj"
+# Optional software-delivery board:
+# create_board factory "code"
 
 printf 'Done. Verify with: kaban board list\n'

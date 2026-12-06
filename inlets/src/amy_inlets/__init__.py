@@ -2,6 +2,6 @@
 
 from amy_inlets.models import InletItem, InletRunStats
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 __all__ = ["InletItem", "InletRunStats", "__version__"]

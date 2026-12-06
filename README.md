@@ -5,7 +5,7 @@ Amy is the starter kit for a **Chief of Staff & Work/Context Factory** built on 
 Where Kaban is the passive system of record (boards, lanes, cards, comments, runs, overview) and `kaban-dispatcher` runs headless agents when cards enter `agent` lanes, **Amy** provides the cognitive and signal-ingestion layers for Principal and Staff engineering work:
 
 1. **Org Brain starter template (`org-brain-template/`)** — a clean, version-controlled Markdown knowledge base (`AGENTS.md`, `goals.md`, `ownership.md`, architecture standards, topology map, ADRs, postmortems, project timelines, and daily ritual logs) that grounds every agent run in your engineering judgment and organizational reality.
-2. **21 portable Agent Skills (`skills/<name>/SKILL.md`)** — standard open Agent Skills compatible with OpenCode, Claude Code, Antigravity, and Pi (including `amy-capture`, `kaban-hitl`, and the 5 `doc-*` document workflow skills), plus `scripts/install-skills.sh` to install them into `kaban-dispatcher`'s flat `<skills_dir>/<name>.md` layout or `.agents/skills/` for interactive rituals, and `scripts/preflight-amy-docs.sh` for CLI preflight checks.
+2. **23 portable Agent Skills (`skills/<name>/SKILL.md`)** — standard open Agent Skills compatible with OpenCode, Claude Code, Antigravity, and Pi (including `amy-capture`, `amy-slack-intake`, `amy-process`, `kaban-hitl`, and the 5 `doc-*` document workflow skills), plus `scripts/install-skills.sh` to install them into `kaban-dispatcher`'s flat `<skills_dir>/<name>.md` layout or `.agents/skills/` for interactive rituals, and `scripts/preflight-amy-docs.sh` for CLI preflight checks.
 3. **`amy-inlets` (`inlets/`)** — a zero-dependency Python 3.12+ code-only, read-only signal ingestion and recurrence daemon (batch Slack/GitHub/ICS Calendar/IMAP Email/declarative duty rules, plus real-time `slack-watch` action stream & deterministic `slack-snapshot` thread/doc fetcher) with two-layer `external_ref` deduplication.
 4. **`amy-docs` (`docs-cli/`)** — a zero-dependency Python 3.12+ CLI for deterministic Markdown-first document review & writing packages (`reviews/YYYY-MM-DD-<slug>/`, `writing/YYYY-MM-DD-<slug>/`, immutable `rounds/NN/`, GitHub/Confluence/2-tier Google Docs adapters, depth-1 context & prior-review memory, derived `INDEX.json`/`INDEX.md`, package validator, and 3-way `sync-merge` Patch Change Lists).
 5. **Dispatcher, board bootstrap & Homebrew bundle (`examples/`, `Brewfile`)** — ready-to-adapt `kaban-dispatcher` configs for OpenCode and Claude Code, a one-command board bootstrap script, and a `Brewfile` for `databeets/tap` tooling.
@@ -14,14 +14,14 @@ Where Kaban is the passive system of record (boards, lanes, cards, comments, run
 
 Amy organizes executive and Staff engineering workflows across six Kaban boards (alongside an optional `factory` board for code delivery):
 
-| Board | Purpose | Automated `agent` lanes | Skills |
+| Board (Display Name) | Purpose | Automated `agent` lanes | Skills |
 | --- | --- | --- | --- |
-| `amy` | Daily Chief of Staff inbox, triage, delegation, ticket creation (`Inbox -> Triage -> Decide -> Create -> Done`) | `triage`, `create` | `amy-triage` *(background)*; `amy-create` *(background / interactive)*; `amy-morning`, `amy-evening`, `amy-weekly` *(interactive)* |
-| `reviews` | RFC, design doc, and PR reviews with Socratic coaching | `brief`, `critique` | `review-brief`, `review-critique`; `doc-fetch`, `doc-refresh`, `doc-evaluate`, `doc-scratchpad`, `doc-close` *(package workflow)* |
-| `writing` | From raw brain-dump to red-teamed RFC/ADR and multi-altitude comms | `scaffold`, `red-team`, `translate` | `writing-scaffold`, `writing-redteam`, `writing-translate`; `doc-fetch`, `doc-close` *(package workflow)* |
-| `incidents` | Live incident synthesis, postmortem mining, and runbook drift audits | `synthesize`, `audit` | `incident-timeline`, `incident-audit` |
-| `projects` | Multi-milestone project planning, dependency DAGs, Gantt timelines, and health check-ins | `plan`, `check-in` | `project-plan`, `project-check` |
-| `personal` | Personal to-do backlog, silent Slack parks, and quick Slack thread capture (`Inbox -> Backlog -> Up Next -> In Progress -> Waiting -> Done`) | — *(app / interactive capture)* | `amy-capture` |
+| `amy` (`👩‍💻 amy`) | Daily Chief of Staff inbox & autonomous router (`[Later rail] \| Inbox -> Process -> [Done rail]`, 0 human lanes, in-place attention flag + auto-resume) | `process` (`skills_by_type`) | `amy-slack-intake`, `amy-process` *(background)*; `amy-morning`, `amy-evening`, `amy-weekly` *(interactive)* |
+| `reviews` (`read`) | RFC, design doc, and PR reviews with Socratic coaching | `brief`, `critique` | `review-brief`, `review-critique`; `doc-fetch`, `doc-refresh`, `doc-evaluate`, `doc-scratchpad`, `doc-close` *(package workflow)* |
+| `writing` (`write`) | From raw brain-dump to red-teamed RFC/ADR and multi-altitude comms | `scaffold`, `red-team`, `translate` | `writing-scaffold`, `writing-redteam`, `writing-translate`; `doc-fetch`, `doc-close` *(package workflow)* |
+| `incidents` (`inc`) | Live incident synthesis, postmortem mining, and runbook drift audits | `synthesize`, `audit` | `incident-timeline`, `incident-audit` |
+| `projects` (`proj`) | Multi-milestone project planning, dependency DAGs, Gantt timelines, and health check-ins | `plan`, `check-in` | `project-plan`, `project-check` |
+| `personal` (`tasks`) | Personal to-do backlog, silent Slack parks, and quick Slack thread capture (`Inbox -> Backlog -> Up Next -> In Progress -> Waiting -> Done`) | — *(app / interactive capture)* | `amy-capture` |
 | *Cross-board* | Interactive human-in-the-loop routing (`needs-input` + `kaban card wait`) | — | `kaban-hitl` *(interactive)* |
 
 **Core safety contract**:
@@ -56,7 +56,7 @@ This creates the `personal`, `amy`, `reviews`, `writing`, `incidents`, and `proj
 
 ### 3. Install the skills
 
-Install all 21 skills into your `kaban-dispatcher` skills directory (flat `<name>.md` layout) and optionally into your Org Brain's `.agents/skills/` for interactive harness discovery:
+Install all 23 skills into your `kaban-dispatcher` skills directory (flat `<name>.md` layout) and optionally into your Org Brain's `.agents/skills/` for interactive harness discovery:
 
 ```sh
 # Flat layout for kaban-dispatcher (<skills_dir>/<name>.md)
@@ -192,6 +192,8 @@ Open your preferred coding/agent harness (OpenCode, Claude Code, Antigravity, or
 │   ├── amy-weekly/SKILL.md
 │   ├── amy-triage/SKILL.md
 │   ├── amy-create/SKILL.md
+│   ├── amy-process/SKILL.md
+│   ├── amy-slack-intake/SKILL.md
 │   ├── doc-close/SKILL.md
 │   ├── doc-evaluate/SKILL.md
 │   ├── doc-fetch/SKILL.md

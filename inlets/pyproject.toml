@@ -1,6 +1,6 @@
 [project]
 name = "amy-inlets"
-version = "0.5.0"
+version = "0.6.0"
 description = "Zero-dependency, read-only signal ingestion and recurrence daemon for Amy + Kaban."
 readme = "README.md"
 requires-python = ">=3.12"
