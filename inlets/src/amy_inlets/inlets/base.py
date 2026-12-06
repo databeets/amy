@@ -14,7 +14,7 @@ from typing import Any, Protocol
 
 from amy_inlets.models import InletItem
 
-DEFAULT_USER_AGENT = "amy-inlets/0.6.1"
+DEFAULT_USER_AGENT = "amy-inlets/0.7.0"
 
 
 class Inlet(Protocol):

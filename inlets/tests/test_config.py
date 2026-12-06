@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from amy_inlets.config import (
+    DEFAULT_OAUTH_KEYCHAIN_SERVICE,
+    LEGACY_OAUTH_KEYCHAIN_SERVICE,
     CalendarConfig,
     ConfigError,
     EmailConfig,
@@ -22,7 +27,9 @@ from amy_inlets.config import (
     SlackRouteRule,
     load_config,
     parse_config_dict,
+    parse_token_ref,
     resolve_secret,
+    resolve_shared_kaban_url,
     validate_config,
 )
 
@@ -53,7 +60,7 @@ class ConfigTests(unittest.TestCase):
             "weekly-project-watchdog",
         ):
             self.assertEqual(by_id[ritual_id].board, "amy")
-            self.assertEqual(by_id[ritual_id].lane, "inbox")
+            self.assertEqual(by_id[ritual_id].lane, "process")
         self.assertEqual(by_id["monthly-postmortem-mine"].board, "incidents")
         self.assertEqual(by_id["monthly-postmortem-mine"].lane, "active")
 
@@ -86,17 +93,40 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.email.lane, "inbox")
         self.assertEqual(validate_config(cfg), [])
 
-    def test_all_inlets_default_to_human_queue_lanes(self) -> None:
+    def test_all_inlets_default_lanes(self) -> None:
         human_lanes = {"inbox", "active"}
         example_path = Path(__file__).resolve().parents[1] / "examples" / "inlets.toml"
         example_cfg = load_config(example_path)
-        parsed_empty = parse_config_dict({})
+        parsed_empty = parse_config_dict({}, environ={}, home=Path("/nonexistent"))
 
-        # Scheduler: example rules use human queue lanes; minimal rule uses board default (None)
+        # Scheduler: `amy` recurrence duty rules default to `process` (for amy-ritual);
+        # non-`amy` rules keep board default (None) unless specified (e.g. incidents -> active).
         self.assertIsNone(RecurrenceRule(id="r1", cadence="daily", title="Daily").lane)
         for rule in example_cfg.recurrence:
-            self.assertIn(rule.lane, human_lanes)
+            if rule.board == "amy":
+                self.assertEqual(rule.lane, "process")
+            else:
+                self.assertIn(rule.lane, human_lanes)
             self.assertNotEqual(rule.lane, "triage")
+
+        parsed_defaults = parse_config_dict(
+            {
+                "recurrence": [
+                    {"id": "amy-duty", "cadence": "daily", "title": "Daily"},
+                    {
+                        "id": "inc-duty",
+                        "cadence": "monthly",
+                        "day": 1,
+                        "board": "incidents",
+                        "title": "Audit",
+                    },
+                ]
+            },
+            environ={},
+            home=Path("/nonexistent"),
+        )
+        self.assertEqual(parsed_defaults.recurrence[0].lane, "process")
+        self.assertIsNone(parsed_defaults.recurrence[1].lane)
 
         # Slack: saved/DM/mention and default channel routes land in human queue lanes
         for slack_cfg in (SlackConfig(), parsed_empty.slack, example_cfg.slack):
@@ -566,6 +596,374 @@ watermark_overlap_seconds = 0
         bool_errors = "\n".join(validate_config(bool_cfg))
         self.assertIn("slack_amy_channel.max_pages:", bool_errors)
         self.assertIn("slack_amy_channel.watermark_overlap_seconds:", bool_errors)
+
+    def test_oauth_keychain_service_defaults_to_databeets_inlets(self) -> None:
+        self.assertEqual(DEFAULT_OAUTH_KEYCHAIN_SERVICE, "databeets.inlets")
+        self.assertEqual(LEGACY_OAUTH_KEYCHAIN_SERVICE, "amy-inlets.mcp-oauth")
+        self.assertEqual(SlackMcpOAuthConfig().keychain_service, "databeets.inlets")
+        self.assertEqual(
+            parse_config_dict({}, environ={}, home=Path("/nonexistent"))
+            .slack_amy_channel.oauth.keychain_service,
+            "databeets.inlets",
+        )
+
+    def test_parse_token_ref_and_resolve_secret_schemes(self) -> None:
+        self.assertEqual(
+            parse_token_ref("keychain:databeets.kaban/agent:amy"),
+            ("keychain", "databeets.kaban/agent:amy"),
+        )
+        self.assertEqual(
+            parse_token_ref("keychain:svc:1/user@example.com/sub"),
+            ("keychain", "svc:1/user@example.com/sub"),
+        )
+        self.assertEqual(parse_token_ref("file:tokens/kaban.token"), ("file", "tokens/kaban.token"))
+        self.assertEqual(parse_token_ref("env:KABAN_TOKEN"), ("env", "KABAN_TOKEN"))
+
+        for bad_ref in (
+            "",
+            "   ",
+            " keychain:svc/acct",
+            "noscheme",
+            "vault:secret/path",
+            "keychain:missing_slash",
+            "keychain:bad space/acct",
+            "keychain:svc/bad space",
+            "keychain:/acct",
+            "keychain:svc/",
+            "file:",
+            "file:   ",
+            "env:1BAD",
+            "env:BAD VAR",
+        ):
+            with self.assertRaises(ConfigError, msg=bad_ref):
+                parse_token_ref(bad_ref)
+            with self.assertRaises(SecretError, msg=bad_ref):
+                resolve_secret(ref=bad_ref)
+
+        # env:<VAR>
+        self.assertEqual(
+            resolve_secret(ref="env:MY_SECRET", environ={"MY_SECRET": " tok-123 \n"}),
+            "tok-123",
+        )
+        self.assertIsNone(resolve_secret(ref="env:MY_SECRET", environ={}, required=False))
+        with self.assertRaises(SecretError):
+            resolve_secret(ref="env:MY_SECRET", environ={}, required=True, label="kaban.token")
+
+        # keychain:<service>/<account> on darwin vs non-darwin (mocked, never real Keychain)
+        seen_argvs: list[list[str]] = []
+
+        def _kc_ok(argv: list[str] | tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+            seen_argvs.append(list(argv))
+            return subprocess.CompletedProcess(list(argv), 0, stdout="kc-secret\n", stderr="")
+
+        self.assertEqual(
+            resolve_secret(
+                ref="keychain:databeets.kaban/agent:amy",
+                platform="darwin",
+                keychain_runner=_kc_ok,  # type: ignore[arg-type]
+            ),
+            "kc-secret",
+        )
+        self.assertEqual(
+            seen_argvs[0],
+            [
+                "/usr/bin/security",
+                "find-generic-password",
+                "-s",
+                "databeets.kaban",
+                "-a",
+                "agent:amy",
+                "-w",
+            ],
+        )
+
+        # Exit 44 -> None when optional, SecretError when required
+        def _kc_missing(argv: list[str] | tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(list(argv), 44, stdout="", stderr="")
+
+        self.assertIsNone(
+            resolve_secret(
+                ref="keychain:databeets.inlets/missing",
+                platform="darwin",
+                required=False,
+                keychain_runner=_kc_missing,  # type: ignore[arg-type]
+            )
+        )
+        with self.assertRaises(SecretError):
+            resolve_secret(
+                ref="keychain:databeets.inlets/missing",
+                platform="darwin",
+                required=True,
+                keychain_runner=_kc_missing,  # type: ignore[arg-type]
+            )
+
+        # Non-44 keychain error -> SecretError even when required=False
+        def _kc_err(argv: list[str] | tuple[str, ...]) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(list(argv), 36, stdout="", stderr="locked")
+
+        with self.assertRaises(SecretError):
+            resolve_secret(
+                ref="keychain:databeets.inlets/locked",
+                platform="darwin",
+                required=False,
+                keychain_runner=_kc_err,  # type: ignore[arg-type]
+            )
+
+        # Non-darwin -> clear macOS-only SecretError
+        with self.assertRaises(SecretError) as ctx_linux:
+            resolve_secret(
+                ref="keychain:databeets.inlets/slack",
+                platform="linux",
+                keychain_runner=_kc_ok,  # type: ignore[arg-type]
+            )
+        self.assertIn("macOS", str(ctx_linux.exception))
+
+        # file:<path> with base_dir, ~ expansion, 0600 enforcement, and regular-file enforcement
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            secret_dir = base / "secrets"
+            secret_dir.mkdir()
+            rel_tok = secret_dir / "kaban.token"
+            rel_tok.write_text("file-tok-1\n", encoding="utf-8")
+            rel_tok.chmod(0o600)
+            self.assertEqual(
+                resolve_secret(ref="file:secrets/kaban.token", base_dir=base),
+                "file-tok-1",
+            )
+
+            # ~ expansion
+            home_tok = base / "home-tok"
+            home_tok.write_text("home-tok-2\n", encoding="utf-8")
+            home_tok.chmod(0o400)
+            with patch.dict(os.environ, {"HOME": str(base)}):
+                self.assertEqual(
+                    resolve_secret(ref="file:~/home-tok", base_dir=secret_dir),
+                    "home-tok-2",
+                )
+
+            # Reject insecure permissions on POSIX
+            if os.name == "posix":
+                rel_tok.chmod(0o644)
+                with self.assertRaises(SecretError) as ctx_perm:
+                    resolve_secret(ref="file:secrets/kaban.token", base_dir=base)
+                self.assertIn("0o644", str(ctx_perm.exception))
+
+            # Reject directory (non-regular file)
+            with self.assertRaises(SecretError) as ctx_dir:
+                resolve_secret(ref="file:secrets", base_dir=base)
+            self.assertIn("not a regular file", str(ctx_dir.exception))
+
+            # Missing file -> SecretError
+            with self.assertRaises(SecretError):
+                resolve_secret(ref="file:secrets/missing.token", base_dir=base)
+
+    def test_token_ref_validation_and_mutual_exclusivity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "inlets.toml"
+            # Valid TOML using token_ref everywhere without secrets existing at validate time
+            cfg_path.write_text(
+                """
+[kaban]
+token_ref = "keychain:databeets.kaban/inlets"
+
+[slack]
+enabled = true
+token_ref = "keychain:databeets.inlets/slack-bot"
+app_token_ref = "env:SLACK_APP_TOKEN"
+
+[slack_realtime]
+enabled = true
+token_ref = "file:tokens/slack-user.token"
+
+[slack_amy_channel]
+enabled = true
+backend = "web_api"
+channel_id = "C_AMY"
+token_ref = "keychain:databeets.inlets/slack-channel"
+
+[github]
+enabled = true
+repos = ["acme/core"]
+username = "dev"
+token_ref = "env:GH_TOK"
+
+[calendar]
+enabled = true
+feeds = ["local.ics"]
+token_ref = "env:CAL_TOK"
+
+[email]
+enabled = true
+host = "imap.example.com"
+username = "eng@example.com"
+password_ref = "keychain:databeets.inlets/imap"
+""",
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path, environ={}, home=Path(tmp))
+            self.assertEqual(cfg.kaban.token_ref, "keychain:databeets.kaban/inlets")
+            self.assertEqual(cfg.slack.token_ref, "keychain:databeets.inlets/slack-bot")
+            self.assertIsNone(cfg.slack.token_env)
+            self.assertEqual(cfg.slack_realtime.token_ref, "file:tokens/slack-user.token")
+            self.assertIsNone(cfg.slack_realtime.token_env)
+            self.assertEqual(cfg.github.token_ref, "env:GH_TOK")
+            self.assertIsNone(cfg.github.token_env)
+            self.assertEqual(cfg.email.password_ref, "keychain:databeets.inlets/imap")
+            self.assertEqual(validate_config(cfg), [])
+
+            # Conflicts when token_ref is combined with legacy fields in TOML
+            conflict_toml = Path(tmp) / "conflict.toml"
+            conflict_toml.write_text(
+                """
+[kaban]
+token_ref = "keychain:databeets.kaban/inlets"
+token_env = "KABAN_TOKEN"
+
+[slack]
+enabled = true
+token_ref = "keychain:databeets.inlets/slack-bot"
+token_env = "SLACK_BOT_TOKEN"
+
+[github]
+enabled = true
+repos = ["acme/core"]
+username = "dev"
+token_ref = "env:GH_TOK"
+token_cmd = ["gh", "auth", "token"]
+""",
+                encoding="utf-8",
+            )
+            parsed_conflict = load_config(
+                conflict_toml, validate=False, environ={}, home=Path(tmp)
+            )
+            conflict_errs = "\n".join(validate_config(parsed_conflict))
+            self.assertIn("kaban.token_ref: cannot be combined with token_env", conflict_errs)
+            self.assertIn("slack.token_ref: cannot be combined with token_env", conflict_errs)
+            self.assertIn("github.token_ref: cannot be combined with token_cmd", conflict_errs)
+
+        # Dataclass mutual exclusivity checks + invalid token_ref syntax
+        bad = InletsConfig(
+            kaban=KabanConfig(
+                token_ref="badscheme:x",
+                token_file=Path("/tmp/kaban.token"),
+            ),
+            slack_amy_channel=SlackAmyChannelConfig(
+                enabled=True,
+                backend="mcp",
+                channel_id="C_AMY",
+                mcp_url="https://mcp.example.com/mcp",
+                token_ref="env:STATIC_TOK",
+                oauth=SlackMcpOAuthConfig(
+                    enabled=True,
+                    client_secret_ref="env:SECRET",
+                ),
+            ),
+            email=EmailConfig(
+                enabled=True,
+                host="imap.example.com",
+                username="u",
+                password_ref="env:P",
+                token_env="T",
+            ),
+        )
+        errs = "\n".join(validate_config(bad))
+        self.assertIn("kaban.token_ref:", errs)
+        self.assertIn("cannot be combined with token_file", errs)
+        self.assertIn(
+            "slack_amy_channel.oauth.enabled = true cannot be combined with token_ref", errs
+        )
+        self.assertIn("slack_amy_channel.oauth: client_secret_ref requires client_id", errs)
+        self.assertIn("email.password_ref: cannot be combined with token_env", errs)
+
+    def test_shared_config_toml_url_fallback_and_precedence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home_dir = root / "home"
+            xdg_dir = root / "xdg"
+            cfg_dir = root / "inlets-dir"
+            override_file = root / "override-config.toml"
+            cfg_dir.mkdir(parents=True)
+
+            # 1. Default when nothing exists
+            self.assertIsNone(
+                resolve_shared_kaban_url(
+                    config_path=cfg_dir / "inlets.toml",
+                    environ={},
+                    home=home_dir,
+                )
+            )
+            inlets_file = cfg_dir / "inlets.toml"
+            inlets_file.write_text('timezone = "UTC"\n', encoding="utf-8")
+            self.assertEqual(
+                load_config(inlets_file, environ={}, home=home_dir).kaban.url,
+                "http://127.0.0.1:4180",
+            )
+
+            # 2. $HOME/.config/databeets/config.toml ([client].url)
+            home_cfg = home_dir / ".config" / "databeets" / "config.toml"
+            home_cfg.parent.mkdir(parents=True)
+            home_cfg.write_text('[client]\nurl = "http://127.0.0.1:5100/"\n', encoding="utf-8")
+            self.assertEqual(
+                load_config(inlets_file, environ={}, home=home_dir).kaban.url,
+                "http://127.0.0.1:5100",
+            )
+
+            # 3. $XDG_CONFIG_HOME/databeets/config.toml overrides $HOME (top url beats [client].url)
+            xdg_cfg = xdg_dir / "databeets" / "config.toml"
+            xdg_cfg.parent.mkdir(parents=True)
+            xdg_cfg.write_text(
+                'url = "http://127.0.0.1:5200"\n[client]\nurl = "http://127.0.0.1:5299"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                load_config(
+                    inlets_file,
+                    environ={"XDG_CONFIG_HOME": str(xdg_dir)},
+                    home=home_dir,
+                ).kaban.url,
+                "http://127.0.0.1:5200",
+            )
+
+            # 4. Sibling config_path.parent / "config.toml" overrides XDG
+            sibling_cfg = cfg_dir / "config.toml"
+            sibling_cfg.write_text('url = "http://127.0.0.1:5300"\n', encoding="utf-8")
+            self.assertEqual(
+                load_config(
+                    inlets_file,
+                    environ={"XDG_CONFIG_HOME": str(xdg_dir)},
+                    home=home_dir,
+                ).kaban.url,
+                "http://127.0.0.1:5300",
+            )
+
+            # 5. $DATABEETS_CONFIG overrides sibling and XDG
+            override_file.write_text('url = "http://127.0.0.1:5400"\n', encoding="utf-8")
+            self.assertEqual(
+                load_config(
+                    inlets_file,
+                    environ={
+                        "DATABEETS_CONFIG": str(override_file),
+                        "XDG_CONFIG_HOME": str(xdg_dir),
+                    },
+                    home=home_dir,
+                ).kaban.url,
+                "http://127.0.0.1:5400",
+            )
+
+            # 6. Explicit [kaban].url in inlets.toml always wins
+            explicit_inlets = cfg_dir / "explicit.toml"
+            explicit_inlets.write_text(
+                '[kaban]\nurl = "http://127.0.0.1:6100"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                load_config(
+                    explicit_inlets,
+                    environ={"DATABEETS_CONFIG": str(override_file)},
+                    home=home_dir,
+                ).kaban.url,
+                "http://127.0.0.1:6100",
+            )
 
 
 if __name__ == "__main__":

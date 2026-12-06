@@ -2,7 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
   macOS LaunchAgent template for amy-inlets.
-  Replace all /path/to/... placeholders and copy to:
+  Default Databeets XDG paths:
+    Config: ~/.config/databeets/inlets.toml
+    State:  ~/.local/share/databeets/inlets
+    Logs:   ~/.local/state/databeets/logs/amy-inlets.log
+  Note: launchd does not expand `~` in plist keys; replace `/path/to/...` and `~`
+  with your absolute home directory (e.g. /Users/<username>) before copying to:
     ~/Library/LaunchAgents/xyz.databeets.amy.inlets.plist
   Load with:
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/xyz.databeets.amy.inlets.plist
@@ -19,11 +24,11 @@
       <string>amy_inlets</string>
       <string>run</string>
       <string>--config</string>
-      <string>/path/to/amy-inlets/inlets.toml</string>
+      <string>~/.config/databeets/inlets.toml</string>
     </array>
 
     <key>WorkingDirectory</key>
-    <string>/path/to/amy-inlets</string>
+    <string>~/.local/share/databeets/inlets</string>
 
     <key>EnvironmentVariables</key>
     <dict>
@@ -41,9 +46,9 @@
     </dict>
 
     <key>StandardOutPath</key>
-    <string>/path/to/amy-inlets/logs/inlets.stdout.log</string>
+    <string>~/.local/state/databeets/logs/amy-inlets.log</string>
 
     <key>StandardErrorPath</key>
-    <string>/path/to/amy-inlets/logs/inlets.stderr.log</string>
+    <string>~/.local/state/databeets/logs/amy-inlets.log</string>
   </dict>
 </plist>

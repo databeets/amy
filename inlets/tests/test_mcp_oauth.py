@@ -1274,12 +1274,105 @@ class TokenStoreTests(unittest.TestCase):
             self.assertEqual(store_linux.path, state_dir / "mcp-oauth-tokens.json")
 
             cfg_kc = SlackMcpOAuthConfig(token_store="keychain")
-            self.assertIsInstance(
-                build_oauth_token_store(cfg_kc, state_dir=state_dir, platform="darwin"),
-                MacOSKeychainTokenStore,
-            )
+            store_default = build_oauth_token_store(cfg_kc, state_dir=state_dir, platform="darwin")
+            self.assertIsInstance(store_default, MacOSKeychainTokenStore)
+            assert isinstance(store_default, MacOSKeychainTokenStore)
+            self.assertEqual(store_default.service, "databeets.inlets")
+            self.assertEqual(store_default.fallback_services, ("amy-inlets.mcp-oauth",))
+            self.assertEqual(store_mac.fallback_services, ())
             with self.assertRaises(McpOAuthStoreError):
                 build_oauth_token_store(cfg_kc, state_dir=state_dir, platform="linux")
+
+    def test_macos_keychain_store_default_service_and_legacy_fallback(self) -> None:
+        record = self._sample_record()
+        raw_json = json.dumps(record.to_dict(), separators=(",", ":"))
+        b64_val = "b64:" + base64.urlsafe_b64encode(raw_json.encode("utf-8")).decode("ascii")
+
+        # 1. Default service is databeets.inlets; load falls back on exit 44 to legacy service
+        calls: list[tuple[list[str], str | None]] = []
+
+        def _fallback_load_runner(
+            argv: list[str], **kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
+            calls.append((list(argv), kwargs.get("input")))
+            service_idx = argv.index("-s") + 1
+            svc = argv[service_idx]
+            if svc == "databeets.inlets":
+                return subprocess.CompletedProcess(argv, 44, stdout="", stderr="not found")
+            if svc == "amy-inlets.mcp-oauth":
+                return subprocess.CompletedProcess(argv, 0, stdout=b64_val + "\n", stderr="")
+            raise AssertionError(f"unexpected service {svc}")
+
+        store = MacOSKeychainTokenStore(
+            fallback_services=("amy-inlets.mcp-oauth",),
+            runner=_fallback_load_runner,
+        )
+        self.assertEqual(store.service, "databeets.inlets")
+        self.assertEqual(store.load("acct-1"), record)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("databeets.inlets", calls[0][0])
+        self.assertIn("amy-inlets.mcp-oauth", calls[1][0])
+
+        # 2. Primary hit returns immediately without touching fallback
+        primary_calls: list[list[str]] = []
+
+        def _primary_load_runner(
+            argv: list[str], **_kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
+            primary_calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, stdout=b64_val + "\n", stderr="")
+
+        store_primary = MacOSKeychainTokenStore(
+            fallback_services=("amy-inlets.mcp-oauth",),
+            runner=_primary_load_runner,
+        )
+        self.assertEqual(store_primary.load("acct-1"), record)
+        self.assertEqual(len(primary_calls), 1)
+        self.assertIn("databeets.inlets", primary_calls[0])
+
+        # 3. save() always writes only to primary service
+        save_calls: list[tuple[list[str], str | None]] = []
+
+        def _save_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            save_calls.append((list(argv), kwargs.get("input")))
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+        store_save = MacOSKeychainTokenStore(
+            fallback_services=("amy-inlets.mcp-oauth",),
+            runner=_save_runner,
+        )
+        store_save.save("acct-1", record)
+        self.assertEqual(len(save_calls), 1)
+        self.assertIn(" -s databeets.inlets -w ", save_calls[0][1] or "")
+
+        # 4. delete() deletes from primary AND fallback; returns True if deleted from any
+        delete_calls: list[list[str]] = []
+
+        def _delete_legacy_only(
+            argv: list[str], **_kwargs: Any
+        ) -> subprocess.CompletedProcess[str]:
+            delete_calls.append(list(argv))
+            svc = argv[argv.index("-s") + 1]
+            rc = 0 if svc == "amy-inlets.mcp-oauth" else 44
+            return subprocess.CompletedProcess(argv, rc, stdout="", stderr="")
+
+        store_del = MacOSKeychainTokenStore(
+            fallback_services=("amy-inlets.mcp-oauth",),
+            runner=_delete_legacy_only,
+        )
+        self.assertTrue(store_del.delete("acct-1"))
+        self.assertEqual(len(delete_calls), 2)
+        self.assertIn("databeets.inlets", delete_calls[0])
+        self.assertIn("amy-inlets.mcp-oauth", delete_calls[1])
+
+        def _delete_none(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(argv, 44, stdout="", stderr="")
+
+        store_del_none = MacOSKeychainTokenStore(
+            fallback_services=("amy-inlets.mcp-oauth",),
+            runner=_delete_none,
+        )
+        self.assertFalse(store_del_none.delete("acct-1"))
 
 
 class RefreshConcurrencyAndRetryTests(unittest.TestCase):

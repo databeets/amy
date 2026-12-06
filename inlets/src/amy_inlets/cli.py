@@ -5,8 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,39 @@ from amy_inlets.slack_realtime import (
 )
 from amy_inlets.slack_snapshot import fetch_thread_snapshot, parse_slack_permalink
 
+DEFAULT_CONFIG_SUBPATH = Path("databeets") / "inlets.toml"
+LEGACY_HOMEBREW_CONFIG_PATH = Path("/opt/homebrew/etc/amy-inlets/inlets.toml")
+
+
+def resolve_config_path(
+    explicit: str | None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    home: Path | None = None,
+    legacy_path: Path = LEGACY_HOMEBREW_CONFIG_PATH,
+) -> Path:
+    """Resolve config file path from `--config`, `AMY_INLETS_CONFIG`, XDG, or legacy Homebrew."""
+    if explicit:
+        return Path(explicit).expanduser()
+    env = os.environ if environ is None else environ
+    env_cfg = env.get("AMY_INLETS_CONFIG", "").strip()
+    if env_cfg:
+        return Path(env_cfg).expanduser()
+    xdg_home = env.get("XDG_CONFIG_HOME", "").strip()
+    if xdg_home:
+        xdg_path = Path(xdg_home).expanduser() / DEFAULT_CONFIG_SUBPATH
+    else:
+        base_home = Path.home() if home is None else home
+        xdg_path = base_home / ".config" / DEFAULT_CONFIG_SUBPATH
+    if xdg_path.is_file():
+        return xdg_path
+    if legacy_path.is_file():
+        return legacy_path
+    raise ConfigError(
+        f"no configuration file found (checked {xdg_path} and {legacy_path}); "
+        "create ~/.config/databeets/inlets.toml, set AMY_INLETS_CONFIG, or pass --config"
+    )
+
 
 def _configure_logging(level_name: str) -> None:
     level = getattr(logging, level_name.upper(), logging.INFO)
@@ -48,8 +82,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
+    _config_help = (
+        "Path to inlets.toml (or .yaml). Defaults to AMY_INLETS_CONFIG, "
+        "~/.config/databeets/inlets.toml, or /opt/homebrew/etc/amy-inlets/inlets.toml."
+    )
+
     run_p = subparsers.add_parser("run", help="Run enabled inlets (continuous daemon or --once).")
-    run_p.add_argument("--config", required=True, help="Path to inlets.toml (or .yaml).")
+    run_p.add_argument("--config", default=None, help=_config_help)
     run_p.add_argument(
         "--once",
         action="store_true",
@@ -74,17 +113,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     val_p = subparsers.add_parser("validate", help="Validate configuration file and exit.")
-    val_p.add_argument("--config", required=True, help="Path to inlets.toml (or .yaml).")
+    val_p.add_argument("--config", default=None, help=_config_help)
 
     status_p = subparsers.add_parser("status", help="Show dedup DB counts and last inlet runs.")
-    status_p.add_argument("--config", required=True, help="Path to inlets.toml (or .yaml).")
+    status_p.add_argument("--config", default=None, help=_config_help)
     status_p.add_argument("--json", action="store_true", help="Emit JSON status output.")
 
     sw_p = subparsers.add_parser(
         "slack-watch",
         help="Run deterministic real-time Slack action stream poller/dispatcher or replay log.",
     )
-    sw_p.add_argument("--config", required=True, help="Path to inlets.toml (or .yaml).")
+    sw_p.add_argument("--config", default=None, help=_config_help)
     sw_p.add_argument(
         "--once",
         action="store_true",
@@ -112,14 +151,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fetch a deterministic Slack thread & linked document snapshot for a permalink.",
     )
     ss_p.add_argument("--link", required=True, help="Slack message or thread permalink URL.")
-    ss_p.add_argument("--config", required=True, help="Path to inlets.toml (or .yaml).")
+    ss_p.add_argument("--config", default=None, help=_config_help)
     ss_p.add_argument("--json", action="store_true", help="Emit JSON snapshot output.")
 
     amy_p = subparsers.add_parser(
         "amy-channel",
         help="Run the channel-locked #amy Slack drop-channel inlet and status sync.",
     )
-    amy_p.add_argument("--config", required=True, help="Path to inlets.toml (or .yaml).")
+    amy_p.add_argument("--config", default=None, help=_config_help)
     amy_p.add_argument(
         "--once",
         action="store_true",
@@ -153,7 +192,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="login",
         help="OAuth action to run (default: login).",
     )
-    auth_p.add_argument("--config", required=True, help="Path to inlets.toml (or .yaml).")
+    auth_p.add_argument("--config", default=None, help=_config_help)
     auth_p.add_argument(
         "--no-browser",
         action="store_true",
@@ -176,9 +215,10 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _cmd_validate(config_path: str) -> int:
+def _cmd_validate(config_path: str | None) -> int:
     try:
-        cfg = load_config(config_path, validate=False)
+        resolved_path = resolve_config_path(config_path)
+        cfg = load_config(resolved_path, validate=False)
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
@@ -204,15 +244,16 @@ def _cmd_validate(config_path: str) -> int:
         if flag
     ]
     print(
-        f"OK: {Path(config_path)} valid (kaban={cfg.kaban.url}, "
+        f"OK: {resolved_path} valid (kaban={cfg.kaban.url}, "
         f"state_dir={cfg.state_dir}, enabled_inlets={enabled or ['none']})"
     )
     return 0
 
 
-def _cmd_status(config_path: str, *, as_json: bool) -> int:
+def _cmd_status(config_path: str | None, *, as_json: bool) -> int:
     try:
-        cfg = load_config(config_path, validate=True)
+        resolved_path = resolve_config_path(config_path)
+        cfg = load_config(resolved_path, validate=True)
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
@@ -250,7 +291,7 @@ def _cmd_status(config_path: str, *, as_json: bool) -> int:
 
 
 def _cmd_run(
-    config_path: str,
+    config_path: str | None,
     *,
     once: bool,
     dry_run: bool,
@@ -258,7 +299,8 @@ def _cmd_run(
     log_level_override: str | None,
 ) -> int:
     try:
-        cfg = load_config(config_path, validate=True)
+        resolved_path = resolve_config_path(config_path)
+        cfg = load_config(resolved_path, validate=True)
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
@@ -285,7 +327,7 @@ def _cmd_run(
 
 
 def _cmd_slack_watch(
-    config_path: str,
+    config_path: str | None,
     *,
     once: bool,
     dry_run: bool,
@@ -293,7 +335,8 @@ def _cmd_slack_watch(
     log_level_override: str | None,
 ) -> int:
     try:
-        cfg = load_config(config_path, validate=True)
+        resolved_path = resolve_config_path(config_path)
+        cfg = load_config(resolved_path, validate=True)
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
@@ -301,10 +344,13 @@ def _cmd_slack_watch(
     _configure_logging(log_level_override or cfg.log_level)
 
     sr = cfg.slack_realtime
+    base_dir = cfg.config_path.parent if cfg.config_path is not None else None
     try:
         token = resolve_secret(
+            ref=sr.token_ref,
             env_name=sr.token_env,
             cmd=sr.token_cmd,
+            base_dir=base_dir,
             required=replay_path is None,
             label="slack_realtime.token",
         )
@@ -348,9 +394,10 @@ def _cmd_slack_watch(
         return watcher.run_forever()
 
 
-def _cmd_slack_snapshot(config_path: str, *, link: str, as_json: bool) -> int:
+def _cmd_slack_snapshot(config_path: str | None, *, link: str, as_json: bool) -> int:
     try:
-        cfg = load_config(config_path, validate=True)
+        resolved_path = resolve_config_path(config_path)
+        cfg = load_config(resolved_path, validate=True)
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
@@ -362,26 +409,33 @@ def _cmd_slack_snapshot(config_path: str, *, link: str, as_json: bool) -> int:
         return 2
 
     sr = cfg.slack_realtime
+    base_dir = cfg.config_path.parent if cfg.config_path is not None else None
     try:
         token = resolve_secret(
+            ref=sr.token_ref,
             env_name=sr.token_env,
             cmd=sr.token_cmd,
+            base_dir=base_dir,
             required=False,
             label="slack_realtime.token",
         )
         api_base_url = sr.api_base_url
-        if not token and (cfg.slack.token_env or cfg.slack.token_cmd):
+        if not token and (cfg.slack.token_ref or cfg.slack.token_env or cfg.slack.token_cmd):
             token = resolve_secret(
+                ref=cfg.slack.token_ref,
                 env_name=cfg.slack.token_env,
                 cmd=cfg.slack.token_cmd,
+                base_dir=base_dir,
                 required=False,
                 label="slack.token",
             )
             api_base_url = cfg.slack.api_base_url
         if not token:
             resolve_secret(
+                ref=sr.token_ref,
                 env_name=sr.token_env,
                 cmd=sr.token_cmd,
+                base_dir=base_dir,
                 required=True,
                 label="slack_realtime.token",
             )
@@ -409,14 +463,15 @@ def _cmd_slack_snapshot(config_path: str, *, link: str, as_json: bool) -> int:
 
 
 def _cmd_amy_channel(
-    config_path: str,
+    config_path: str | None,
     *,
     once: bool,
     dry_run: bool,
     log_level_override: str | None,
 ) -> int:
     try:
-        cfg = load_config(config_path, validate=True)
+        resolved_path = resolve_config_path(config_path)
+        cfg = load_config(resolved_path, validate=True)
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
@@ -431,9 +486,9 @@ def _cmd_amy_channel(
             file=sys.stderr,
         )
         return 2
-    if ac.backend == "web_api" and not (ac.token_env or ac.token_cmd):
+    if ac.backend == "web_api" and not (ac.token_ref or ac.token_env or ac.token_cmd):
         print(
-            "Configuration error: slack_amy_channel requires token_env or token_cmd "
+            "Configuration error: slack_amy_channel requires token_ref, token_env, or token_cmd "
             "when backend = 'web_api'",
             file=sys.stderr,
         )
@@ -471,7 +526,7 @@ def _format_epoch_utc(epoch: Any) -> str:
 
 
 def _cmd_auth(
-    config_path: str,
+    config_path: str | None,
     *,
     target: str,
     action: str,
@@ -481,7 +536,8 @@ def _cmd_auth(
     log_level_override: str | None,
 ) -> int:
     try:
-        cfg = load_config(config_path, validate=True)
+        resolved_path = resolve_config_path(config_path)
+        cfg = load_config(resolved_path, validate=True)
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
@@ -506,7 +562,7 @@ def _cmd_auth(
         )
         return 2
 
-    has_static_token = bool(ac.token_env or ac.token_cmd)
+    has_static_token = bool(ac.token_ref or ac.token_env or ac.token_cmd)
     has_static_header = has_static_authorization_header(ac.mcp_headers)
     static_auth_configured = has_static_token or has_static_header
 
@@ -517,8 +573,9 @@ def _cmd_auth(
         )
         return 2
 
+    base_dir = cfg.config_path.parent if cfg.config_path is not None else None
     try:
-        manager = build_amy_channel_oauth_manager(ac, state_dir=cfg.state_dir)
+        manager = build_amy_channel_oauth_manager(ac, state_dir=cfg.state_dir, base_dir=base_dir)
     except (ConfigError, SecretError) as exc:
         print(f"Configuration/secret error: {exc}", file=sys.stderr)
         return 2

@@ -1,9 +1,14 @@
 # systemd unit template for amy-inlets (Linux / cloud host).
 #
-# Copy to /etc/systemd/system/amy-inlets.service (or ~/.config/systemd/user/amy-inlets.service),
-# replace all /path/to/... placeholders, then run:
-#   systemctl daemon-reload
-#   systemctl enable --now amy-inlets
+# Default Databeets XDG paths:
+#   Config: ~/.config/databeets/inlets.toml
+#   State:  ~/.local/share/databeets/inlets
+#   Logs:   ~/.local/state/databeets/logs/amy-inlets.log
+#
+# Copy to ~/.config/systemd/user/amy-inlets.service (or /etc/systemd/system/amy-inlets.service),
+# replace `/path/to/...` and expand `~` (or use `%h` in systemd user units), then run:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now amy-inlets
 
 [Unit]
 Description=Amy Inlets — Read-Only Signal Ingestion & Recurrence Daemon
@@ -12,10 +17,12 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/path/to/amy-inlets
+WorkingDirectory=~/.local/share/databeets/inlets
 Environment=PYTHONPATH=/path/to/amy/inlets/src
-EnvironmentFile=/path/to/amy-inlets/inlets.env
-ExecStart=/path/to/python3 -m amy_inlets run --config /path/to/amy-inlets/inlets.toml
+EnvironmentFile=-~/.config/databeets/inlets.env
+ExecStart=/path/to/python3 -m amy_inlets run --config ~/.config/databeets/inlets.toml
+StandardOutput=append:~/.local/state/databeets/logs/amy-inlets.log
+StandardError=append:~/.local/state/databeets/logs/amy-inlets.log
 Restart=on-failure
 RestartSec=15
 
@@ -23,7 +30,7 @@ RestartSec=15
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
-ReadWritePaths=/path/to/amy-inlets/state
+ReadWritePaths=~/.local/share/databeets/inlets ~/.local/state/databeets/logs
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=default.target

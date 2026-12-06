@@ -5,7 +5,7 @@ Amy is the starter kit for a **Chief of Staff & Work/Context Factory** built on 
 Where Kaban is the passive system of record (boards, lanes, cards, comments, runs, overview) and `kaban-dispatcher` runs headless agents when cards enter `agent` lanes, **Amy** provides the cognitive and signal-ingestion layers for Principal and Staff engineering work:
 
 1. **Org Brain starter template (`org-brain-template/`)** — a clean, version-controlled Markdown knowledge base (`AGENTS.md`, `goals.md`, `ownership.md`, architecture standards, topology map, ADRs, postmortems, project timelines, and daily ritual logs) that grounds every agent run in your engineering judgment and organizational reality.
-2. **24 portable Agent Skills (`skills/<name>/SKILL.md`)** — standard open Agent Skills compatible with OpenCode, Claude Code, Antigravity, and Pi (including `amy-capture`, `amy-slack-intake`, `amy-ritual`, `amy-process`, `kaban-hitl`, and the 5 `doc-*` document workflow skills), plus `scripts/install-skills.sh` to install them into `kaban-dispatcher`'s flat `<skills_dir>/<name>.md` layout or `.agents/skills/` for interactive rituals, and `scripts/preflight-amy-docs.sh` for CLI preflight checks.
+2. **24 portable Agent Skills (`skills/<name>/SKILL.md`)** — standard open Agent Skills compatible with OpenCode, Claude Code, Antigravity, and Pi (including `amy-capture`, `amy-slack-intake`, `amy-ritual`, `amy-process`, `kaban-hitl`, and the 5 `doc-*` document workflow skills), plus `scripts/install-skills.sh` to install them into `~/.config/databeets/skills/` by default (Model 2, with optional `--link-agents` / `--link-claude` or flat `--dispatcher-dir`), and `scripts/preflight-amy-docs.sh` for CLI preflight checks.
 3. **`amy-inlets` (`inlets/`)** — a zero-dependency Python 3.12+ code-only, read-only signal ingestion and recurrence daemon (batch Slack/GitHub/ICS Calendar/IMAP Email/declarative duty rules, plus real-time `slack-watch` action stream & deterministic `slack-snapshot` thread/doc fetcher) with two-layer `external_ref` deduplication.
 4. **`amy-docs` (`docs-cli/`)** — a zero-dependency Python 3.12+ CLI for deterministic Markdown-first document review & writing packages (`reviews/YYYY-MM-DD-<slug>/`, `writing/YYYY-MM-DD-<slug>/`, immutable `rounds/NN/`, GitHub/Confluence/2-tier Google Docs adapters, depth-1 context & prior-review memory, derived `INDEX.json`/`INDEX.md`, package validator, and 3-way `sync-merge` Patch Change Lists).
 5. **Dispatcher, board bootstrap & Homebrew bundle (`examples/`, `Brewfile`)** — ready-to-adapt `kaban-dispatcher` configs for OpenCode and Claude Code, a one-command board bootstrap script, and a `Brewfile` for `databeets/tap` tooling.
@@ -56,52 +56,66 @@ This creates the `personal`, `amy`, `reviews`, `writing`, `incidents`, and `proj
 
 ### 3. Install the skills
 
-Install all 24 skills into your `kaban-dispatcher` skills directory (flat `<name>.md` layout) and optionally into your Org Brain's `.agents/skills/` for interactive harness discovery:
+By default (Model 2), `scripts/install-skills.sh` installs all 24 skills in standard nested `<name>/SKILL.md` layout into `~/.config/databeets/skills/` (`${XDG_CONFIG_HOME:-$HOME/.config}/databeets/skills`):
 
 ```sh
-# Flat layout for kaban-dispatcher (<skills_dir>/<name>.md)
+# Model 2 default: install nested <name>/SKILL.md into ~/.config/databeets/skills/
+./scripts/install-skills.sh
+
+# Also symlink installed skill dirs into ~/.agents/skills/ and ~/.claude/skills/ for interactive harnesses
+./scripts/install-skills.sh --link-agents --link-claude
+
+# Symlink SKILL.md files so edits in this repo propagate immediately
+./scripts/install-skills.sh --symlink --link-agents
+
+# Custom nested dir or legacy flat layout for kaban-dispatcher (<dir>/<name>.md)
+./scripts/install-skills.sh --skills-dir /custom/skills
 ./scripts/install-skills.sh --dispatcher-dir /path/to/dispatcher/skills
-
-# Standard nested layout for interactive harnesses (.agents/skills/<name>/SKILL.md)
-./scripts/install-skills.sh --agents-dir /path/to/org-brain/.agents/skills
-
-# Both at once, using symlinks so edits here propagate immediately
-./scripts/install-skills.sh --symlink \
-  --dispatcher-dir /path/to/dispatcher/skills \
-  --agents-dir /path/to/org-brain/.agents/skills
 ```
 
 ### 4. Configure and start `kaban-dispatcher`
 
-Copy either `examples/kaban-dispatcher.opencode.toml` or `examples/kaban-dispatcher.claude.toml`, edit `workdir` to point at `/path/to/org-brain`, set your preferred `model`, and tighten permissions (`chmod 600` is required by `kaban-dispatcher`):
+Copy either `examples/kaban-dispatcher.opencode.toml` or `examples/kaban-dispatcher.claude.toml` to `~/.config/databeets/kaban-dispatcher.toml`, edit `workdir` to point at `/path/to/org-brain`, set your preferred `model`, and tighten permissions (`chmod 600` is required by `kaban-dispatcher`):
 
 ```sh
-cp examples/kaban-dispatcher.opencode.toml /path/to/dispatcher/kaban-dispatcher.toml
-chmod 600 /path/to/dispatcher/kaban-dispatcher.toml
-# Edit workdir, skills_dir, and model in kaban-dispatcher.toml
-kaban-dispatcher --config /path/to/dispatcher/kaban-dispatcher.toml --check
-kaban-dispatcher --config /path/to/dispatcher/kaban-dispatcher.toml
+mkdir -p ~/.config/databeets ~/.local/share/databeets/dispatcher ~/.local/state/databeets/logs
+cp examples/kaban-dispatcher.opencode.toml ~/.config/databeets/kaban-dispatcher.toml
+chmod 600 ~/.config/databeets/kaban-dispatcher.toml
+# Edit workdir and model in ~/.config/databeets/kaban-dispatcher.toml
+# (defaults: skills_dirs = ["~/.config/databeets/skills"],
+#  state_dir = "~/.local/share/databeets/dispatcher",
+#  log_file = "~/.local/state/databeets/logs/kaban-dispatcher.log")
+kaban-dispatcher --config ~/.config/databeets/kaban-dispatcher.toml --check
+kaban-dispatcher --config ~/.config/databeets/kaban-dispatcher.toml
 ```
 
 ### 5. Configure and run `amy-inlets` (Wave 2 Signal Ingestion & Recurrence)
 
-See [inlets/README.md](inlets/README.md) for full details. Copy [inlets/examples/inlets.toml](inlets/examples/inlets.toml), configure env/keychain secret commands, validate, and run:
+See [inlets/README.md](inlets/README.md) for full details. Copy [inlets/examples/inlets.toml](inlets/examples/inlets.toml) to `~/.config/databeets/inlets.toml`, configure `token_ref` (`keychain:...`, `file:...` with `0600`, or `env:...`) or legacy `token_env` / `token_cmd`, validate, and run (`--config` is optional once `~/.config/databeets/inlets.toml` exists):
 
 ```sh
-cp inlets/examples/inlets.toml /path/to/amy-inlets/inlets.toml
-chmod 600 /path/to/amy-inlets/inlets.toml
-PYTHONPATH=inlets/src python3 -m amy_inlets validate --config /path/to/amy-inlets/inlets.toml
-PYTHONPATH=inlets/src python3 -m amy_inlets run --config /path/to/amy-inlets/inlets.toml --once --dry-run
-PYTHONPATH=inlets/src python3 -m amy_inlets run --config /path/to/amy-inlets/inlets.toml
+mkdir -p ~/.config/databeets ~/.local/share/databeets/inlets ~/.local/state/databeets/logs
+cp inlets/examples/inlets.toml ~/.config/databeets/inlets.toml
+chmod 600 ~/.config/databeets/inlets.toml
+PYTHONPATH=inlets/src python3 -m amy_inlets validate
+PYTHONPATH=inlets/src python3 -m amy_inlets run --once --dry-run
+PYTHONPATH=inlets/src python3 -m amy_inlets run
 ```
 
 For real-time Slack reaction capture (`capture_now` -> `amy://capture`, `park` -> silent `personal/inbox` card, `vip_signal` -> `amy://notify`) and deterministic thread/document snapshots:
 
 ```sh
-PYTHONPATH=inlets/src python3 -m amy_inlets slack-watch --config /path/to/amy-inlets/inlets.toml --once --dry-run
-PYTHONPATH=inlets/src python3 -m amy_inlets slack-watch --config /path/to/amy-inlets/inlets.toml
-PYTHONPATH=inlets/src python3 -m amy_inlets slack-snapshot --link "https://workspace.slack.com/archives/C123/p1700000000123456" --config /path/to/amy-inlets/inlets.toml --json
+PYTHONPATH=inlets/src python3 -m amy_inlets slack-watch --once --dry-run
+PYTHONPATH=inlets/src python3 -m amy_inlets slack-watch
+PYTHONPATH=inlets/src python3 -m amy_inlets slack-snapshot --link "https://workspace.slack.com/archives/C123/p1700000000123456" --json
 ```
+
+#### Unified Databeets XDG Layout & Keychain Conventions
+
+- **Config (`~/.config/databeets/`)**: `inlets.toml`, `kaban-dispatcher.toml`, optional shared `config.toml` (`url` / `[client].url` inherited by `amy-inlets` when `[kaban].url` is omitted), and `skills/` (`~/.config/databeets/skills/`).
+- **State (`~/.local/share/databeets/`)**: `inlets/` (`dedup.db`, `slack-actions.jsonl`, Linux `mcp-oauth-tokens.json`) and `dispatcher/`.
+- **Logs (`~/.local/state/databeets/logs/`)**: `amy-inlets.log` and `kaban-dispatcher.log`.
+- **Secrets (`token_ref`) & Keychain**: unified `token_ref` supports `keychain:<service>/<account>`, `file:<path>` (enforces regular file + `0600` on POSIX), and `env:<VAR>`. MCP OAuth tokens default to macOS Keychain service `databeets.inlets` (with automatic fallback read/delete from legacy `amy-inlets.mcp-oauth`).
 
 ### 6. Configure and run `amy-docs` (Document Review & Writing Packages)
 

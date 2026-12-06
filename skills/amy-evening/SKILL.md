@@ -26,7 +26,7 @@ Present a tight summary comparing **Morning Plan vs. Reality**:
    - Cards still in `waiting-on-me` or `stuck` that need a 2-minute decision or explicit rollover.
    - Cards in `waiting-outside` that are aging and may need a follow-up nudge tomorrow.
 4. **Proposed Rollover / Defer / Close Actions**:
-   - For each unfinished item, propose one concrete action: **Roll over to tomorrow** (keep in `inbox`/`decide`/`in-progress`), **Defer** (`waiting` on `amy`/`reviews`/`projects`, or `backlog` on `reviews`/`projects`/`factory`), **Delegate** (naming owner from `ownership.md`, move to `waiting`), or **Close** (move to `done`, or `archive` on `factory`).
+   - For each unfinished item, propose one concrete action: **Roll over to tomorrow** (keep in `inbox`/`in-progress`/`up-next`), **Defer** (`later` on `amy`, `waiting` on `personal`/`reviews`/`projects`, or `backlog` on `personal`/`reviews`/`projects`/`factory`), **Delegate** (naming owner from `ownership.md`, move to `waiting` on `personal`/`reviews`/`projects` or `later` on `amy` with an owner note), or **Close** (move to `done`, or `archive` on `factory`).
 5. **Tomorrow's First Thing**: Suggest 1–2 prep items or early-morning decisions based on tomorrow's calendar.
 
 ### Step 2: Interactive Confirmation
@@ -34,7 +34,7 @@ Ask the user to confirm or adjust the rollover/defer/close list and capture any 
 
 ### Step 3: Execute Approved Kaban Updates
 Only after user confirmation:
-- Defer, close, or move cards as approved using each board's real workflow lanes (`kaban card move <id> <lane> --board <board>` or MCP `move_card` — e.g., `waiting` or `done` on `amy`; `backlog`, `waiting`, or `done` on `reviews`/`projects`; `archive` on `factory`).
+- Defer, close, or move cards as approved using each board's real workflow lanes (`kaban card move <id> <lane> --board <board>` or MCP `move_card` — e.g., `later` or `done` on `amy`; `backlog`, `up-next`, `waiting`, or `done` on `personal`/`reviews`/`projects`; `archive` on `factory`).
 - Capture any new follow-up items on the target board's intake queue (`kaban card add "<title>" --board <board> ...` — `inbox` on `amy`/`reviews`, `planned` on `projects`, `ideas` on `writing`, `active` on `incidents`).
 - Update card priority fields (`impact`/`urgency`) for tomorrow's rollovers via `kaban card edit` with `--revision <rev>`.
 

@@ -1,30 +1,35 @@
 # Example kaban-dispatcher configuration for Amy + Work/Context Factory (OpenCode adapter).
 #
 # Usage:
-#   1. Copy this file into your dispatcher directory and tighten permissions:
-#        chmod 600 kaban-dispatcher.toml
-#   2. Install skills into skills_dir using scripts/install-skills.sh:
-#        ./scripts/install-skills.sh --dispatcher-dir /path/to/dispatcher/skills
+#   1. Copy this file to ~/.config/databeets/kaban-dispatcher.toml and tighten permissions:
+#        mkdir -p ~/.config/databeets
+#        cp examples/kaban-dispatcher.opencode.toml ~/.config/databeets/kaban-dispatcher.toml
+#        chmod 600 ~/.config/databeets/kaban-dispatcher.toml
+#   2. Install skills into ~/.config/databeets/skills using scripts/install-skills.sh:
+#        ./scripts/install-skills.sh
 #   3. Replace workdir ("/path/to/org-brain") and model ("provider/model") below.
 #   4. Validate and run:
-#        kaban-dispatcher --config kaban-dispatcher.toml --check
-#        kaban-dispatcher --config kaban-dispatcher.toml
+#        kaban-dispatcher --config ~/.config/databeets/kaban-dispatcher.toml --check
+#        kaban-dispatcher --config ~/.config/databeets/kaban-dispatcher.toml
 
 actor = "dispatcher"
 boards = ["amy", "reviews", "writing", "incidents", "projects"]
-state_dir = "state"
-skills_dir = "skills"
+state_dir = "~/.local/share/databeets/dispatcher"
+skills_dirs = ["~/.config/databeets/skills"]
 max_runs = 4
-log_file = "dispatcher.log"
+log_file = "~/.local/state/databeets/logs/kaban-dispatcher.log"
 
 [server]
 url = "http://127.0.0.1:4180"
-# Enable when Kaban server identity is turned on (keep token files chmod 600):
+# Enable when Kaban server identity is turned on:
+# token_ref = "keychain:databeets.kaban/dispatcher"
+# Legacy private token file fallback (chmod 600):
 # token_file = "dispatcher.token"
 
 [profiles.amy-worker]
 adapter = "opencode"
 reporter = "agent:amy-worker"
+# reporter_token_ref = "keychain:databeets.kaban/agent:amy"
 # reporter_token_file = "amy-worker.token"
 workdir = "/path/to/org-brain"
 model = "provider/model"
@@ -39,6 +44,7 @@ default_eta_seconds = 120
 [profiles.context-analyst]
 adapter = "opencode"
 reporter = "agent:context-analyst"
+# reporter_token_ref = "keychain:databeets.kaban/agent:context-analyst"
 # reporter_token_file = "context-analyst.token"
 workdir = "/path/to/org-brain"
 model = "provider/model"

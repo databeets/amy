@@ -28,7 +28,7 @@ Present a structured, evidence-backed review:
    - Map shipped cards and completed reviews/ADRs to each goal (`G1`–`G5`).
    - Highlight **unaligned work** (time spent on Non-Goals or low-impact reactive work) and **starved goals** (goals with zero forward movement this week).
 2. **Stale Queue & Waiting Audit**:
-   - Flag cards sitting in `waiting-outside` (`waiting`), `backlog` (`reviews`/`projects`/`factory`), `inbox` / intake queues, or `needs-input` beyond 7 days.
+   - Flag cards sitting in `amy/later`, `waiting-outside` (`waiting` on `personal`/`reviews`/`projects`), `backlog` (`personal`/`reviews`/`projects`/`factory`), `inbox` / intake queues, or open questions (`needs-input`) beyond 7 days.
    - Recommend for each: **Nudge** (with `DRAFT — DO NOT AUTO-SEND`), **Escalate**, **Delegate** (naming owner from `ownership.md`), or **Close** (`done`, or `archive` on `factory`).
 3. **Systemic Patterns & Recurring Commitments**:
    - Surface repeating themes from `daily/` notes and `incidents`/`reviews` boards (e.g., recurring review bottlenecks, unclosed postmortem action items, recurring syncs that could be async).
@@ -38,7 +38,7 @@ Present a structured, evidence-backed review:
 
 ### Step 2: Interactive Refinement & Cleanup Decisions
 Walk through the stale list and next week's themes with the user. Confirm:
-- Which stale cards to close (`done`, or `archive` on `factory`), defer (`waiting`, or `backlog` on `reviews`/`projects`/`factory`), or re-score.
+- Which stale cards to close (`done`, or `archive` on `factory`), defer (`later` on `amy`, `waiting` or `backlog` on `personal`/`reviews`/`projects`/`factory`), or re-score.
 - Whether `goals.md` or `ownership.md` needs any updates based on reality.
 - Which cards to seed or promote for Monday morning.
 

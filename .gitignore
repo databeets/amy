@@ -31,3 +31,6 @@ dist/
 state/
 .env
 .env.*
+
+# uv lockfile
+inlets/uv.lock

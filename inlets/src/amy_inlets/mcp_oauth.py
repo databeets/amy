@@ -31,7 +31,13 @@ from typing import Any, Protocol, runtime_checkable
 from urllib.parse import parse_qs, parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 from amy_inlets import __version__
-from amy_inlets.config import SecretError, SlackMcpOAuthConfig, resolve_secret
+from amy_inlets.config import (
+    DEFAULT_OAUTH_KEYCHAIN_SERVICE,
+    LEGACY_OAUTH_KEYCHAIN_SERVICE,
+    SecretError,
+    SlackMcpOAuthConfig,
+    resolve_secret,
+)
 from amy_inlets.inlets.base import DEFAULT_USER_AGENT
 
 logger = logging.getLogger(__name__)
@@ -431,11 +437,18 @@ class MacOSKeychainTokenStore:
 
     def __init__(
         self,
-        service: str = "amy-inlets.mcp-oauth",
+        service: str = DEFAULT_OAUTH_KEYCHAIN_SERVICE,
         security_bin: str = "/usr/bin/security",
         runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+        fallback_services: Sequence[str] = (),
     ) -> None:
         self.service = _validate_keychain_identifier(service, "service")
+        cleaned_fallbacks: list[str] = []
+        for fb in fallback_services:
+            validated = _validate_keychain_identifier(fb, "fallback service")
+            if validated != self.service and validated not in cleaned_fallbacks:
+                cleaned_fallbacks.append(validated)
+        self.fallback_services: tuple[str, ...] = tuple(cleaned_fallbacks)
         self.security_bin = security_bin
         self._runner = runner
 
@@ -463,28 +476,34 @@ class MacOSKeychainTokenStore:
 
     def load(self, account: str) -> OAuthTokenRecord | None:
         safe_account = _validate_keychain_identifier(account, "account")
-        proc = self._run_security(
-            [
-                self.security_bin,
-                "find-generic-password",
-                "-s",
-                self.service,
-                "-a",
-                safe_account,
-                "-w",
-            ]
-        )
-        if proc.returncode == 44:
-            return None
-        if proc.returncode != 0:
-            err_detail = sanitize_secret_text((proc.stderr or proc.stdout or "").strip())
-            suffix = f": {err_detail}" if err_detail else ""
-            raise McpOAuthStoreError(
-                f"failed to load OAuth token from macOS Keychain (exit {proc.returncode}){suffix}"
+        raw = ""
+        found = False
+        for svc in (self.service, *self.fallback_services):
+            proc = self._run_security(
+                [
+                    self.security_bin,
+                    "find-generic-password",
+                    "-s",
+                    svc,
+                    "-a",
+                    safe_account,
+                    "-w",
+                ]
             )
+            if proc.returncode == 44:
+                continue
+            if proc.returncode != 0:
+                err_detail = sanitize_secret_text((proc.stderr or proc.stdout or "").strip())
+                suffix = f": {err_detail}" if err_detail else ""
+                raise McpOAuthStoreError(
+                    f"failed to load OAuth token from macOS Keychain (exit {proc.returncode})"
+                    f"{suffix}"
+                )
+            raw = (proc.stdout or "").strip()
+            found = True
+            break
 
-        raw = (proc.stdout or "").strip()
-        if not raw:
+        if not found or not raw:
             return None
 
         try:
@@ -531,25 +550,30 @@ class MacOSKeychainTokenStore:
 
     def delete(self, account: str) -> bool:
         safe_account = _validate_keychain_identifier(account, "account")
-        proc = self._run_security(
-            [
-                self.security_bin,
-                "delete-generic-password",
-                "-s",
-                self.service,
-                "-a",
-                safe_account,
-            ]
-        )
-        if proc.returncode == 44:
-            return False
-        if proc.returncode == 0:
-            return True
-        err_detail = sanitize_secret_text((proc.stderr or proc.stdout or "").strip())
-        suffix = f": {err_detail}" if err_detail else ""
-        raise McpOAuthStoreError(
-            f"failed to delete OAuth token from macOS Keychain (exit {proc.returncode}){suffix}"
-        )
+        deleted_any = False
+        for svc in (self.service, *self.fallback_services):
+            proc = self._run_security(
+                [
+                    self.security_bin,
+                    "delete-generic-password",
+                    "-s",
+                    svc,
+                    "-a",
+                    safe_account,
+                ]
+            )
+            if proc.returncode == 44:
+                continue
+            if proc.returncode == 0:
+                deleted_any = True
+                continue
+            err_detail = sanitize_secret_text((proc.stderr or proc.stdout or "").strip())
+            suffix = f": {err_detail}" if err_detail else ""
+            raise McpOAuthStoreError(
+                f"failed to delete OAuth token from macOS Keychain (exit {proc.returncode})"
+                f"{suffix}"
+            )
+        return deleted_any
 
 
 def _validate_account_name(account: str) -> str:
@@ -705,15 +729,26 @@ def build_oauth_token_store(
     active_platform = (sys.platform if platform is None else platform).lower()
     token_file = oauth_config.token_file or (state_dir / "mcp-oauth-tokens.json")
     mode = oauth_config.token_store
+    fallback_services = (
+        (LEGACY_OAUTH_KEYCHAIN_SERVICE,)
+        if oauth_config.keychain_service == DEFAULT_OAUTH_KEYCHAIN_SERVICE
+        else ()
+    )
     if mode == "file":
         return FileTokenStore(token_file)
     if mode == "keychain":
         if active_platform != "darwin":
             raise McpOAuthStoreError("keychain OAuth token store is only supported on macOS")
-        return MacOSKeychainTokenStore(service=oauth_config.keychain_service)
+        return MacOSKeychainTokenStore(
+            service=oauth_config.keychain_service,
+            fallback_services=fallback_services,
+        )
     if mode == "auto":
         if active_platform == "darwin":
-            return MacOSKeychainTokenStore(service=oauth_config.keychain_service)
+            return MacOSKeychainTokenStore(
+                service=oauth_config.keychain_service,
+                fallback_services=fallback_services,
+            )
         return FileTokenStore(token_file)
     raise McpOAuthStoreError(f"unsupported OAuth token_store: {mode!r}")
 
@@ -1322,6 +1357,7 @@ class McpOAuthManager:
         profile: str = "slack-amy-channel",
         timeout: float = 15.0,
         headers: Mapping[str, str] | None = None,
+        base_dir: Path | None = None,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self.mcp_url = normalize_mcp_url(mcp_url)
@@ -1331,6 +1367,7 @@ class McpOAuthManager:
         self.account = oauth_account_key(profile, self.mcp_url)
         self.timeout = timeout
         self.headers: dict[str, str] = dict(headers or {})
+        self.base_dir = base_dir
         self._clock = clock
         self._lock = threading.Lock()
 
@@ -1344,12 +1381,18 @@ class McpOAuthManager:
         )
 
     def _resolve_configured_client_secret(self) -> str | None:
-        if not (self.oauth_config.client_secret_env or self.oauth_config.client_secret_cmd):
+        if not (
+            self.oauth_config.client_secret_ref
+            or self.oauth_config.client_secret_env
+            or self.oauth_config.client_secret_cmd
+        ):
             return None
         try:
             return resolve_secret(
+                ref=self.oauth_config.client_secret_ref,
                 env_name=self.oauth_config.client_secret_env,
                 cmd=self.oauth_config.client_secret_cmd,
+                base_dir=self.base_dir,
                 required=True,
                 label="slack_amy_channel.oauth.client_secret",
             )

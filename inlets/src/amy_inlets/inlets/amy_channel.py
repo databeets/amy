@@ -55,6 +55,7 @@ def build_amy_channel_oauth_manager(
     config: SlackAmyChannelConfig,
     *,
     state_dir: Path | None = None,
+    base_dir: Path | None = None,
     token_store: OAuthTokenStore | None = None,
     clock: Callable[[], float] | None = None,
 ) -> McpOAuthManager:
@@ -80,6 +81,7 @@ def build_amy_channel_oauth_manager(
             profile="slack-amy-channel",
             timeout=config.timeout_seconds,
             headers=config.mcp_headers,
+            base_dir=base_dir,
             clock=clock,
         )
     return McpOAuthManager(
@@ -89,6 +91,7 @@ def build_amy_channel_oauth_manager(
         profile="slack-amy-channel",
         timeout=config.timeout_seconds,
         headers=config.mcp_headers,
+        base_dir=base_dir,
     )
 
 
@@ -96,6 +99,7 @@ def build_amy_channel_backend(
     config: SlackAmyChannelConfig,
     *,
     state_dir: Path | None = None,
+    base_dir: Path | None = None,
     token_store: OAuthTokenStore | None = None,
     auth_provider: McpAuthProvider | None = None,
 ) -> SlackChannelBackend:
@@ -107,9 +111,11 @@ def build_amy_channel_backend(
         if not config.mcp_url.strip():
             raise ConfigError("slack_amy_channel.mcp_url is required when backend = 'mcp'")
         token = resolve_secret(
+            ref=config.token_ref,
             env_name=config.token_env,
             cmd=config.token_cmd,
-            required=bool(config.token_env or config.token_cmd),
+            base_dir=base_dir,
+            required=bool(config.token_ref or config.token_env or config.token_cmd),
             label="slack_amy_channel.token",
         )
         static_auth_header = has_static_authorization_header(config.mcp_headers)
@@ -123,6 +129,7 @@ def build_amy_channel_backend(
             active_auth_provider = build_amy_channel_oauth_manager(
                 config,
                 state_dir=state_dir,
+                base_dir=base_dir,
                 token_store=token_store,
             )
         return SlackMcpBackend(
@@ -139,8 +146,10 @@ def build_amy_channel_backend(
 
     if config.backend == "web_api":
         token = resolve_secret(
+            ref=config.token_ref,
             env_name=config.token_env,
             cmd=config.token_cmd,
+            base_dir=base_dir,
             required=True,
             label="slack_amy_channel.token",
         )
@@ -755,10 +764,11 @@ def build_amy_channel_inlet(
 ) -> AmyChannelInlet:
     """Construct an AmyChannelInlet from a loaded InletsConfig."""
     ac = config.slack_amy_channel
+    base_dir = config.config_path.parent if config.config_path is not None else None
     active_backend = (
         backend
         if backend is not None
-        else build_amy_channel_backend(ac, state_dir=config.state_dir)
+        else build_amy_channel_backend(ac, state_dir=config.state_dir, base_dir=base_dir)
     )
     web_url = ac.kaban_web_url or config.kaban.url
     return AmyChannelInlet(

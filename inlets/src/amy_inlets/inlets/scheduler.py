@@ -105,10 +105,16 @@ class SchedulerInlet:
                 f"Scheduled for `{local_dt:%Y-%m-%d}` ({self.tz})."
             )
 
+        target_lane = (
+            rule.lane
+            if rule.lane is not None
+            else ("process" if rule.board == "amy" else None)
+        )
+
         return InletItem(
             external_ref=external_ref,
             board=rule.board,
-            lane=rule.lane,
+            lane=target_lane,
             title=title,
             body=body,
             type=rule.type,

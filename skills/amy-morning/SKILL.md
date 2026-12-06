@@ -17,7 +17,7 @@ Run read-only lookups before proposing anything:
 2. **Kaban state** (use `kaban` CLI or Kaban MCP `--all-boards` tools):
    - `kaban overview --json` (or MCP `overview`) — inspect `waiting-on-me`, `stuck`, `agents-working`, `waiting-outside`, and `recently-done`.
    - `kaban board list --json` (or MCP `list_boards`) — verify active boards (`amy`, `reviews`, `writing`, `incidents`, `projects`, `factory`, etc.).
-   - For active boards with queued/gate work, run `kaban card list --board <key> --json` (or MCP `list_cards`) to inspect `inbox`, `triage`, `decide`, `review`, and `needs-input` cards.
+   - For active boards with queued/gate work, run `kaban card list --board <key> --json` (or MCP `list_cards`) to inspect `inbox`, `later`, `process`, open questions (`needs-input`), and board-specific queue/review lanes (such as `backlog`, `up-next`, `waiting`, `brief`, `critique`, `planned`, `active`).
 3. **Today's calendar & notes**:
    - Check any calendar export, local daily note draft (`daily/YYYY-MM-DD.md` if it already exists), or ask the user briefly if calendar context is not available in the workspace.
 
@@ -32,7 +32,7 @@ Do **not** ask open-ended "What do you want to do today?" questions. Open with a
    - Select **at most 3** high-leverage outcomes tied to `goals.md` (`impact: 3` or blocking `urgency: 3`).
    - For each item, state: **Card ID / Board**, **Goal alignment** (`G1`–`G3` or urgent reliability/unblock), **Definition of Done today**, and **Recommended time block**.
 4. **Suggested Defers / Delegations**:
-   - Call out 1–3 tempting items that align with Non-Goals or low leverage and should be deferred (`waiting`/`done`) or delegated using `ownership.md`.
+   - Call out 1–3 tempting items that align with Non-Goals or low leverage and should be deferred (`later` on `amy`, `waiting`/`backlog` on `personal`/`reviews`/`projects`, or closed as `done`) or delegated using `ownership.md`.
 
 ### Step 2: Interactive Refinement
 Ask the user to react to the proposed Top 3, add any meetings/constraints not visible in the repo, and confirm which card updates to execute. Iterate concisely until the user approves the plan.
@@ -44,7 +44,7 @@ Only after the user confirms:
   kaban card edit <card-id> --board <board> --revision <rev> --impact 3 --urgency 3 --goal "G1"
   ```
   (Or MCP `edit_card` with the card's current `revision`.)
-- Move approved cards between owner-allowed lanes if requested (e.g., `inbox` -> `triage`, `decide` -> `waiting` or `done`, or answering open agent questions via `kaban card comment <id> --board <board> --answers <comment-id> --text "..."`).
+- Move approved cards between owner-allowed lanes if requested (e.g., on `amy`: `inbox` -> `process`, `later`, or `done`; on `personal`/`reviews`/`projects`: `inbox`/`backlog` -> `up-next`/`waiting`/`done`; or answer open agent questions via `kaban card comment <id> --board <board> --answers <comment-id> --text "..."`).
 - Add any new capture cards the user dictated via `kaban card add "<title>" --board <board> ...`.
 
 ### Step 4: Write or Update `daily/YYYY-MM-DD.md`

@@ -93,8 +93,20 @@ class SchedulerTests(unittest.TestCase):
         t3 = datetime(2026, 12, 1, 10, 16, tzinfo=UTC)
 
         self.assertEqual(inlet.poll(now=t1)[0].external_ref, "recur:pulse:2026-12-01T10:00Z")
+        self.assertEqual(inlet.poll(now=t1)[0].lane, "process")
         self.assertEqual(inlet.poll(now=t2)[0].external_ref, "recur:pulse:2026-12-01T10:00Z")
         self.assertEqual(inlet.poll(now=t3)[0].external_ref, "recur:pulse:2026-12-01T10:15Z")
+
+        incidents_rule = RecurrenceRule(
+            id="inc-audit",
+            cadence="monthly",
+            day=1,
+            board="incidents",
+            title="Monthly audit",
+        )
+        inc_items = SchedulerInlet([incidents_rule], timezone="UTC").poll(now=t1)
+        self.assertEqual(len(inc_items), 1)
+        self.assertIsNone(inc_items[0].lane)
 
 
 if __name__ == "__main__":

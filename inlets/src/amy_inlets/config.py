@@ -6,7 +6,9 @@ import importlib
 import math
 import os
 import re
+import stat
 import subprocess
+import sys
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -43,7 +45,12 @@ _FORBIDDEN_SECRET_KEYS = frozenset(
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _RULE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _KEYCHAIN_SERVICE_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+_KEYCHAIN_ACCOUNT_RE = re.compile(r"^[A-Za-z0-9._:@/-]+$")
 _TIME_HM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+DEFAULT_OAUTH_KEYCHAIN_SERVICE = "databeets.inlets"
+LEGACY_OAUTH_KEYCHAIN_SERVICE = "amy-inlets.mcp-oauth"
+VALID_TOKEN_REF_SCHEMES = frozenset({"keychain", "file", "env"})
 
 VALID_CADENCES = frozenset({"daily", "weekly", "monthly", "interval_minutes"})
 WEEKDAY_MAP: dict[str, int] = {
@@ -83,6 +90,7 @@ class SecretError(Exception):
 class KabanConfig:
     url: str = "http://127.0.0.1:4180"
     actor: str | None = "agent:inlet"
+    token_ref: str | None = None
     token_env: str | None = None
     token_cmd: tuple[str, ...] = ()
     token_file: Path | None = None
@@ -129,8 +137,10 @@ class SlackConfig:
     enabled: bool = False
     poll_interval_seconds: int = 300
     api_base_url: str = "https://slack.com/api"
+    token_ref: str | None = None
     token_env: str | None = "SLACK_BOT_TOKEN"
     token_cmd: tuple[str, ...] = ()
+    app_token_ref: str | None = None
     app_token_env: str | None = None
     app_token_cmd: tuple[str, ...] = ()
     user_id: str = ""
@@ -168,6 +178,7 @@ class SlackMcpOAuthConfig:
 
     enabled: bool | None = None
     client_id: str | None = None
+    client_secret_ref: str | None = None
     client_secret_env: str | None = None
     client_secret_cmd: tuple[str, ...] = ()
     scopes: tuple[str, ...] = ()
@@ -177,7 +188,7 @@ class SlackMcpOAuthConfig:
     callback_path: str = "/callback"
     login_timeout_seconds: float = 180.0
     token_store: str = "auto"
-    keychain_service: str = "amy-inlets.mcp-oauth"
+    keychain_service: str = DEFAULT_OAUTH_KEYCHAIN_SERVICE
     token_file: Path | None = None
 
 
@@ -218,6 +229,7 @@ class SlackAmyChannelConfig:
     lookback_hours: int = 0
     history_limit: int = 50
     api_base_url: str = "https://slack.com/api"
+    token_ref: str | None = None
     token_env: str | None = None
     token_cmd: tuple[str, ...] = ()
     workspace_domain: str | None = None
@@ -258,6 +270,7 @@ class SlackAmyChannelConfig:
 class SlackRealtimeConfig:
     enabled: bool = False
     api_base_url: str = "https://slack.com/api"
+    token_ref: str | None = None
     token_env: str | None = "SLACK_USER_TOKEN"
     token_cmd: tuple[str, ...] = ()
     self_user_id: str = ""
@@ -279,6 +292,7 @@ class GitHubConfig:
     enabled: bool = False
     poll_interval_seconds: int = 300
     api_base_url: str = "https://api.github.com"
+    token_ref: str | None = None
     token_env: str | None = "GITHUB_TOKEN"
     token_cmd: tuple[str, ...] = ()
     use_gh_cli: bool = False
@@ -300,6 +314,7 @@ class CalendarConfig:
     enabled: bool = False
     poll_interval_seconds: int = 300
     feeds: tuple[str, ...] = ()
+    token_ref: str | None = None
     token_env: str | None = None
     token_cmd: tuple[str, ...] = ()
     lookahead_hours: int = 24
@@ -326,8 +341,10 @@ class EmailConfig:
     host: str = ""
     port: int = 993
     username: str = ""
+    password_ref: str | None = None
     password_env: str | None = None
     password_cmd: tuple[str, ...] = ()
+    token_ref: str | None = None
     token_env: str | None = None
     token_cmd: tuple[str, ...] = ()
     folder: str = "INBOX"
@@ -355,21 +372,167 @@ class InletsConfig:
     config_path: Path | None = None
 
 
+def parse_token_ref(ref: str) -> tuple[str, str]:
+    """Parse and validate a unified `token_ref` string into `(scheme, target)`."""
+    if not isinstance(ref, str) or not ref.strip():
+        raise ConfigError(
+            "must be non-empty ('keychain:<service>/<account>', 'file:<path>', or 'env:<VAR>')"
+        )
+    if ref != ref.strip():
+        raise ConfigError("must not have leading or trailing whitespace")
+    scheme, sep, target = ref.partition(":")
+    if not sep or not scheme or not target:
+        raise ConfigError(
+            f"invalid token_ref {ref!r}: expected 'keychain:<service>/<account>', "
+            "'file:<path>', or 'env:<VAR>'"
+        )
+    if scheme == "keychain":
+        service, slash, account = target.partition("/")
+        if (
+            slash != "/"
+            or _KEYCHAIN_SERVICE_RE.fullmatch(service) is None
+            or _KEYCHAIN_ACCOUNT_RE.fullmatch(account) is None
+        ):
+            raise ConfigError(
+                f"invalid keychain token_ref {ref!r}: expected 'keychain:<service>/<account>' "
+                "with service matching [A-Za-z0-9._:-]+ and account matching [A-Za-z0-9._:@/-]+"
+            )
+        return scheme, target
+    if scheme == "file":
+        if not target.strip() or "\x00" in target or "\n" in target or "\r" in target:
+            raise ConfigError(f"invalid file token_ref {ref!r}: path must be non-empty")
+        return scheme, target
+    if scheme == "env":
+        if _ENV_NAME_RE.fullmatch(target) is None:
+            raise ConfigError(
+                f"invalid env token_ref {ref!r}: invalid environment variable name {target!r}"
+            )
+        return scheme, target
+    raise ConfigError(
+        f"unsupported token_ref scheme {scheme!r}: expected one of "
+        f"{sorted(VALID_TOKEN_REF_SCHEMES)}"
+    )
+
+
+def _read_private_token_file(path: Path, *, label: str) -> str:
+    open_flags = os.O_RDONLY
+    if hasattr(os, "O_NONBLOCK"):
+        open_flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(path, open_flags)
+    except OSError as exc:
+        reason = exc.strerror or type(exc).__name__
+        raise SecretError(f"failed to read {label} file {path}: {reason}") from None
+
+    chunks: list[bytes] = []
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise SecretError(f"{label} file {path} is not a regular file")
+        if os.name == "posix" and (info.st_mode & 0o066) != 0:
+            mode_oct = oct(stat.S_IMODE(info.st_mode))
+            raise SecretError(
+                f"{label} file {path} has insecure permissions ({mode_oct}); "
+                "expected chmod 600 (mode & 0o066 == 0)"
+            )
+        total = 0
+        max_bytes = 64 * 1024
+        while total <= max_bytes:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > max_bytes:
+            raise SecretError(f"{label} file {path} exceeds maximum secret size")
+    except OSError as exc:
+        reason = exc.strerror or type(exc).__name__
+        raise SecretError(f"failed to read {label} file {path}: {reason}") from None
+    finally:
+        os.close(fd)
+
+    try:
+        return b"".join(chunks).decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise SecretError(f"{label} file {path} is not valid UTF-8") from None
+
+
 def resolve_secret(
     *,
     env_name: str | None = None,
     cmd: Sequence[str] = (),
     file_path: Path | None = None,
+    ref: str | None = None,
+    base_dir: Path | None = None,
     required: bool = False,
     label: str = "secret",
     environ: Mapping[str, str] | None = None,
     cmd_runner: Callable[[Sequence[str]], str] | None = None,
+    platform: str | None = None,
+    keychain_runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] | None = None,
 ) -> str | None:
-    """Resolve a secret strictly from environment variable, command, or private file.
+    """Resolve a secret strictly from token_ref, environment variable, command, or private file.
 
     Never includes secret contents in exceptions or logs.
     """
     env = os.environ if environ is None else environ
+    if ref is not None:
+        try:
+            scheme, target = parse_token_ref(ref)
+        except ConfigError as exc:
+            raise SecretError(f"invalid {label} token_ref: {exc}") from None
+
+        if scheme == "keychain":
+            service, account = target.split("/", 1)
+            active_platform = (sys.platform if platform is None else platform).lower()
+            if active_platform != "darwin":
+                raise SecretError(
+                    f"{label} uses keychain token_ref ({ref!r}), which is only supported on macOS"
+                )
+            argv = [
+                "/usr/bin/security",
+                "find-generic-password",
+                "-s",
+                service,
+                "-a",
+                account,
+                "-w",
+            ]
+            try:
+                if keychain_runner is not None:
+                    proc = keychain_runner(argv)
+                else:
+                    proc = subprocess.run(
+                        argv,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=15,
+                    )
+            except (OSError, subprocess.SubprocessError) as exc:
+                raise SecretError(
+                    f"failed to resolve {label} via macOS Keychain: {type(exc).__name__}"
+                ) from None
+            if proc.returncode == 44:
+                cleaned_kc = ""
+            elif proc.returncode != 0:
+                raise SecretError(
+                    f"failed to resolve {label} via macOS Keychain (exit {proc.returncode})"
+                )
+            else:
+                cleaned_kc = (proc.stdout or "").strip()
+            if cleaned_kc:
+                return cleaned_kc
+        elif scheme == "file":
+            resolved_file = _resolve_path(target, base_dir)
+            cleaned_file = _read_private_token_file(resolved_file, label=label)
+            if cleaned_file:
+                return cleaned_file
+        elif scheme == "env":
+            cleaned_env = env.get(target, "").strip()
+            if cleaned_env:
+                return cleaned_env
+
     if env_name:
         value = env.get(env_name, "").strip()
         if value:
@@ -403,6 +566,8 @@ def resolve_secret(
             return content
     if required:
         sources: list[str] = []
+        if ref is not None:
+            sources.append(ref)
         if env_name:
             sources.append(f"env:{env_name}")
         if cmd:
@@ -426,9 +591,20 @@ def _validate_secret_source(
     cmd: tuple[str, ...],
     file_path: Path | None = None,
     *,
+    ref: str | None = None,
     env_field: str = "token_env",
     cmd_field: str = "token_cmd",
+    file_field: str = "token_file",
+    ref_field: str = "token_ref",
 ) -> None:
+    if ref is not None:
+        if not isinstance(ref, str):
+            errors.append(f"{prefix}.{ref_field}: expected string")
+        else:
+            try:
+                parse_token_ref(ref)
+            except ConfigError as exc:
+                errors.append(f"{prefix}.{ref_field}: {exc}")
     if env_name is not None and (
         not isinstance(env_name, str) or not _ENV_NAME_RE.fullmatch(env_name)
     ):
@@ -436,7 +612,19 @@ def _validate_secret_source(
     if cmd and any(not isinstance(part, str) or not part for part in cmd):
         errors.append(f"{prefix}.{cmd_field}: command entries must be non-empty strings")
     if file_path is not None and not str(file_path).strip():
-        errors.append(f"{prefix}.token_file: must not be empty")
+        errors.append(f"{prefix}.{file_field}: must not be empty")
+    if ref is not None:
+        conflicts: list[str] = []
+        if env_name is not None:
+            conflicts.append(env_field)
+        if cmd:
+            conflicts.append(cmd_field)
+        if file_path is not None:
+            conflicts.append(file_field)
+        if conflicts:
+            errors.append(
+                f"{prefix}.{ref_field}: cannot be combined with {', '.join(conflicts)}"
+            )
 
 
 def validate_config(config: InletsConfig) -> list[str]:
@@ -473,6 +661,7 @@ def validate_config(config: InletsConfig) -> list[str]:
         config.kaban.token_env,
         config.kaban.token_cmd,
         config.kaban.token_file,
+        ref=config.kaban.token_ref,
     )
 
     # Recurrence rules
@@ -521,14 +710,22 @@ def validate_config(config: InletsConfig) -> list[str]:
         errors.append("slack.poll_interval_seconds: must be >= 1")
     if config.slack.lookback_hours < 1:
         errors.append("slack.lookback_hours: must be >= 1")
-    _validate_secret_source(errors, "slack", config.slack.token_env, config.slack.token_cmd)
+    _validate_secret_source(
+        errors,
+        "slack",
+        config.slack.token_env,
+        config.slack.token_cmd,
+        ref=config.slack.token_ref,
+    )
     _validate_secret_source(
         errors,
         "slack",
         config.slack.app_token_env,
         config.slack.app_token_cmd,
+        ref=config.slack.app_token_ref,
         env_field="app_token_env",
         cmd_field="app_token_cmd",
+        ref_field="app_token_ref",
     )
     for idx, route in enumerate(config.slack.routes):
         try:
@@ -538,9 +735,9 @@ def validate_config(config: InletsConfig) -> list[str]:
         if not route.board.strip():
             errors.append(f"slack.routes[{idx}].board: must not be empty")
     if config.slack.enabled:
-        has_bot = bool(config.slack.token_env or config.slack.token_cmd)
+        has_bot = bool(config.slack.token_ref or config.slack.token_env or config.slack.token_cmd)
         if not has_bot:
-            errors.append("slack: enabled=true requires token_env or token_cmd")
+            errors.append("slack: enabled=true requires token_ref, token_env, or token_cmd")
         if not (config.slack.poll_saved or config.slack.poll_dms or config.slack.channels):
             errors.append(
                 "slack: enabled=true requires at least one of poll_saved, poll_dms, or channels"
@@ -554,7 +751,13 @@ def validate_config(config: InletsConfig) -> list[str]:
         errors.append("slack_realtime.poll_interval_seconds: must be >= 1")
     if sr.lookback_seconds < 1:
         errors.append("slack_realtime.lookback_seconds: must be >= 1")
-    _validate_secret_source(errors, "slack_realtime", sr.token_env, sr.token_cmd)
+    _validate_secret_source(
+        errors,
+        "slack_realtime",
+        sr.token_env,
+        sr.token_cmd,
+        ref=sr.token_ref,
+    )
     if not sr.capture_emoji.strip(": "):
         errors.append("slack_realtime.capture_emoji: must not be empty")
     if not sr.park_emoji.strip(": "):
@@ -571,8 +774,8 @@ def validate_config(config: InletsConfig) -> list[str]:
         errors.append("slack_realtime.park_lane: must not be empty")
     if sr.doc_fetch_cmd and any(not isinstance(part, str) or not part for part in sr.doc_fetch_cmd):
         errors.append("slack_realtime.doc_fetch_cmd: command entries must be non-empty strings")
-    if sr.enabled and not (sr.token_env or sr.token_cmd):
-        errors.append("slack_realtime: enabled=true requires token_env or token_cmd")
+    if sr.enabled and not (sr.token_ref or sr.token_env or sr.token_cmd):
+        errors.append("slack_realtime: enabled=true requires token_ref, token_env, or token_cmd")
 
     # Slack #amy Drop-Channel
     ac = config.slack_amy_channel
@@ -599,7 +802,13 @@ def validate_config(config: InletsConfig) -> list[str]:
         errors.append(f"slack_amy_channel.mcp_url: invalid URL {ac.mcp_url!r}")
     if ac.kaban_web_url is not None and not _check_http_url(ac.kaban_web_url):
         errors.append(f"slack_amy_channel.kaban_web_url: invalid URL {ac.kaban_web_url!r}")
-    _validate_secret_source(errors, "slack_amy_channel", ac.token_env, ac.token_cmd)
+    _validate_secret_source(
+        errors,
+        "slack_amy_channel",
+        ac.token_env,
+        ac.token_cmd,
+        ref=ac.token_ref,
+    )
     for h_key, h_val in ac.mcp_headers.items():
         if not isinstance(h_key, str) or not h_key.strip():
             errors.append("slack_amy_channel.mcp_headers: header names must be non-empty strings")
@@ -668,8 +877,10 @@ def validate_config(config: InletsConfig) -> list[str]:
             errors.append("slack_amy_channel.channel_id: required when enabled = true")
         if ac.backend == "mcp" and not ac.mcp_url.strip():
             errors.append("slack_amy_channel.mcp_url: required when backend = 'mcp'")
-        if ac.backend == "web_api" and not (ac.token_env or ac.token_cmd):
-            errors.append("slack_amy_channel: backend = 'web_api' requires token_env or token_cmd")
+        if ac.backend == "web_api" and not (ac.token_ref or ac.token_env or ac.token_cmd):
+            errors.append(
+                "slack_amy_channel: backend = 'web_api' requires token_ref, token_env, or token_cmd"
+            )
 
     oauth = ac.oauth
     if oauth.token_store not in VALID_OAUTH_TOKEN_STORES:
@@ -712,22 +923,34 @@ def validate_config(config: InletsConfig) -> list[str]:
         "slack_amy_channel.oauth",
         oauth.client_secret_env,
         oauth.client_secret_cmd,
-        oauth.token_file,
+        ref=oauth.client_secret_ref,
         env_field="client_secret_env",
         cmd_field="client_secret_cmd",
+        ref_field="client_secret_ref",
     )
-    if (oauth.client_secret_env or oauth.client_secret_cmd) and not (
+    if oauth.token_file is not None and not str(oauth.token_file).strip():
+        errors.append("slack_amy_channel.oauth.token_file: must not be empty")
+    if (oauth.client_secret_ref or oauth.client_secret_env or oauth.client_secret_cmd) and not (
         oauth.client_id and oauth.client_id.strip()
     ):
-        errors.append(
-            "slack_amy_channel.oauth: client_secret_env/client_secret_cmd requires client_id"
-        )
+        if oauth.client_secret_ref and not (oauth.client_secret_env or oauth.client_secret_cmd):
+            errors.append("slack_amy_channel.oauth: client_secret_ref requires client_id")
+        else:
+            errors.append(
+                "slack_amy_channel.oauth: client_secret_env/client_secret_cmd requires client_id"
+            )
     if oauth.enabled is True and ac.backend != "mcp":
         errors.append("slack_amy_channel.oauth.enabled = true requires backend = 'mcp'")
-    if oauth.enabled is True and (ac.token_env or ac.token_cmd):
-        errors.append(
-            "slack_amy_channel.oauth.enabled = true cannot be combined with token_env or token_cmd"
-        )
+    if oauth.enabled is True and (ac.token_ref or ac.token_env or ac.token_cmd):
+        if ac.token_ref and not (ac.token_env or ac.token_cmd):
+            errors.append(
+                "slack_amy_channel.oauth.enabled = true cannot be combined with token_ref"
+            )
+        else:
+            errors.append(
+                "slack_amy_channel.oauth.enabled = true cannot be combined with "
+                "token_env or token_cmd"
+            )
 
     # GitHub
     if not _check_http_url(config.github.api_base_url):
@@ -736,7 +959,13 @@ def validate_config(config: InletsConfig) -> list[str]:
         errors.append("github.poll_interval_seconds: must be >= 1")
     if config.github.max_prs_per_repo < 1:
         errors.append("github.max_prs_per_repo: must be >= 1")
-    _validate_secret_source(errors, "github", config.github.token_env, config.github.token_cmd)
+    _validate_secret_source(
+        errors,
+        "github",
+        config.github.token_env,
+        config.github.token_cmd,
+        ref=config.github.token_ref,
+    )
     if config.github.enabled:
         if not (config.github.repos or config.github.orgs):
             errors.append("github: enabled=true requires at least one entry in repos or orgs")
@@ -745,9 +974,15 @@ def validate_config(config: InletsConfig) -> list[str]:
                 errors.append(f"github.repos[{idx}]: expected 'owner/repo', got {repo!r}")
         if config.github.watch_review_requests and not config.github.username.strip():
             errors.append("github.username: required when watch_review_requests = true")
-        if not (config.github.token_env or config.github.token_cmd or config.github.use_gh_cli):
+        if not (
+            config.github.token_ref
+            or config.github.token_env
+            or config.github.token_cmd
+            or config.github.use_gh_cli
+        ):
             errors.append(
-                "github: enabled=true requires token_env, token_cmd, or use_gh_cli = true"
+                "github: enabled=true requires token_ref, token_env, "
+                "token_cmd, or use_gh_cli = true"
             )
 
     # Calendar
@@ -756,7 +991,11 @@ def validate_config(config: InletsConfig) -> list[str]:
     if config.calendar.lookahead_hours < 1:
         errors.append("calendar.lookahead_hours: must be >= 1")
     _validate_secret_source(
-        errors, "calendar", config.calendar.token_env, config.calendar.token_cmd
+        errors,
+        "calendar",
+        config.calendar.token_env,
+        config.calendar.token_cmd,
+        ref=config.calendar.token_ref,
     )
     if config.calendar.enabled and not config.calendar.feeds:
         errors.append("calendar.feeds: enabled=true requires at least one ICS URL or file path")
@@ -775,24 +1014,57 @@ def validate_config(config: InletsConfig) -> list[str]:
         "email",
         config.email.password_env,
         config.email.password_cmd,
+        ref=config.email.password_ref,
         env_field="password_env",
         cmd_field="password_cmd",
+        ref_field="password_ref",
     )
-    _validate_secret_source(errors, "email", config.email.token_env, config.email.token_cmd)
+    _validate_secret_source(
+        errors,
+        "email",
+        config.email.token_env,
+        config.email.token_cmd,
+        ref=config.email.token_ref,
+    )
+    if config.email.password_ref is not None:
+        cross_conflicts: list[str] = []
+        if config.email.token_ref is not None:
+            cross_conflicts.append("token_ref")
+        if config.email.token_env is not None:
+            cross_conflicts.append("token_env")
+        if config.email.token_cmd:
+            cross_conflicts.append("token_cmd")
+        if cross_conflicts:
+            errors.append(
+                f"email.password_ref: cannot be combined with {', '.join(cross_conflicts)}"
+            )
+    if config.email.token_ref is not None:
+        cross_tok_conflicts: list[str] = []
+        if config.email.password_env is not None:
+            cross_tok_conflicts.append("password_env")
+        if config.email.password_cmd:
+            cross_tok_conflicts.append("password_cmd")
+        if cross_tok_conflicts:
+            errors.append(
+                f"email.token_ref: cannot be combined with {', '.join(cross_tok_conflicts)}"
+            )
     if config.email.enabled:
         if not config.email.host.strip():
             errors.append("email.host: required when email.enabled = true")
         if not config.email.username.strip():
             errors.append("email.username: required when email.enabled = true")
         has_secret = bool(
-            config.email.password_env
+            config.email.password_ref
+            or config.email.password_env
             or config.email.password_cmd
+            or config.email.token_ref
             or config.email.token_env
             or config.email.token_cmd
         )
         if not has_secret:
             errors.append(
-                "email: enabled=true requires password_env, password_cmd, token_env, or token_cmd"
+                "email: enabled=true requires password_ref, password_env, password_cmd, "
+                "token_ref, token_env, or token_cmd"
             )
 
     return errors
@@ -803,7 +1075,8 @@ def _reject_plaintext_secrets(section_name: str, data: Mapping[str, Any]) -> Non
         if key in data:
             raise ConfigError(
                 f"plaintext secret key '{section_name}.{key}' is forbidden; "
-                "use token_env / token_cmd (or password_env / password_cmd) instead"
+                "use token_ref, token_env / token_cmd (or password_ref / password_env / "
+                "password_cmd) instead"
             )
 
 
@@ -943,13 +1216,20 @@ def _parse_recurrence(raw: Any) -> tuple[RecurrenceRule, ...]:
     for idx, entry in enumerate(entries):
         path = f"recurrence[{idx}]"
         _check_known_keys(entry, allowed, path)
+        board = _str_val(entry.get("board"), f"{path}.board", "amy")
+        if "lane" in entry:
+            lane = _str_or_none(entry.get("lane"), f"{path}.lane")
+        elif board == "amy":
+            lane = "process"
+        else:
+            lane = None
         rules.append(
             RecurrenceRule(
                 id=_str_val(entry.get("id"), f"{path}.id"),
                 cadence=_str_val(entry.get("cadence"), f"{path}.cadence"),
                 title=_str_val(entry.get("title"), f"{path}.title"),
-                board=_str_val(entry.get("board"), f"{path}.board", "amy"),
-                lane=_str_or_none(entry.get("lane"), f"{path}.lane"),
+                board=board,
+                lane=lane,
                 body=_str_val(entry.get("body"), f"{path}.body", ""),
                 type=_str_or_none(entry.get("type"), f"{path}.type"),
                 goal=_str_or_none(entry.get("goal"), f"{path}.goal"),
@@ -977,8 +1257,10 @@ def _parse_slack(raw: Any) -> SlackConfig:
             "enabled",
             "poll_interval_seconds",
             "api_base_url",
+            "token_ref",
             "token_env",
             "token_cmd",
+            "app_token_ref",
             "app_token_env",
             "app_token_cmd",
             "user_id",
@@ -1019,6 +1301,14 @@ def _parse_slack(raw: Any) -> SlackConfig:
             )
         routes = tuple(parsed_routes)
 
+    token_ref = _str_or_none(sec.get("token_ref"), "slack.token_ref")
+    if "token_env" in sec:
+        token_env = _str_or_none(sec.get("token_env"), "slack.token_env")
+    elif token_ref is not None:
+        token_env = None
+    else:
+        token_env = "SLACK_BOT_TOKEN"
+
     return SlackConfig(
         enabled=_bool_val(sec.get("enabled"), "slack.enabled", False),
         poll_interval_seconds=_int_val(
@@ -1027,10 +1317,10 @@ def _parse_slack(raw: Any) -> SlackConfig:
         api_base_url=_str_val(
             sec.get("api_base_url"), "slack.api_base_url", "https://slack.com/api"
         ).rstrip("/"),
-        token_env=_str_or_none(sec.get("token_env"), "slack.token_env")
-        if "token_env" in sec
-        else "SLACK_BOT_TOKEN",
+        token_ref=token_ref,
+        token_env=token_env,
         token_cmd=_str_tuple(sec.get("token_cmd"), "slack.token_cmd"),
+        app_token_ref=_str_or_none(sec.get("app_token_ref"), "slack.app_token_ref"),
         app_token_env=_str_or_none(sec.get("app_token_env"), "slack.app_token_env"),
         app_token_cmd=_str_tuple(sec.get("app_token_cmd"), "slack.app_token_cmd"),
         user_id=_str_val(sec.get("user_id"), "slack.user_id", ""),
@@ -1062,6 +1352,7 @@ def _parse_slack_realtime(raw: Any, base_dir: Path | None) -> SlackRealtimeConfi
         {
             "enabled",
             "api_base_url",
+            "token_ref",
             "token_env",
             "token_cmd",
             "self_user_id",
@@ -1084,14 +1375,21 @@ def _parse_slack_realtime(raw: Any, base_dir: Path | None) -> SlackRealtimeConfi
     log_raw = _str_val(sec.get("action_log_path"), "slack_realtime.action_log_path", "").strip()
     action_log_path = str(_resolve_path(log_raw, base_dir)) if log_raw else ""
 
+    token_ref = _str_or_none(sec.get("token_ref"), "slack_realtime.token_ref")
+    if "token_env" in sec:
+        token_env = _str_or_none(sec.get("token_env"), "slack_realtime.token_env")
+    elif token_ref is not None:
+        token_env = None
+    else:
+        token_env = "SLACK_USER_TOKEN"
+
     return SlackRealtimeConfig(
         enabled=_bool_val(sec.get("enabled"), "slack_realtime.enabled", False),
         api_base_url=_str_val(
             sec.get("api_base_url"), "slack_realtime.api_base_url", "https://slack.com/api"
         ).rstrip("/"),
-        token_env=_str_or_none(sec.get("token_env"), "slack_realtime.token_env")
-        if "token_env" in sec
-        else "SLACK_USER_TOKEN",
+        token_ref=token_ref,
+        token_env=token_env,
         token_cmd=_str_tuple(sec.get("token_cmd"), "slack_realtime.token_cmd"),
         self_user_id=_str_val(sec.get("self_user_id"), "slack_realtime.self_user_id", "").strip(),
         capture_emoji=_str_val(
@@ -1241,6 +1539,7 @@ def _parse_slack_mcp_oauth(
         {
             "enabled",
             "client_id",
+            "client_secret_ref",
             "client_secret_env",
             "client_secret_cmd",
             "scopes",
@@ -1277,6 +1576,9 @@ def _parse_slack_mcp_oauth(
     return SlackMcpOAuthConfig(
         enabled=enabled,
         client_id=client_id,
+        client_secret_ref=_str_or_none(
+            sec.get("client_secret_ref"), "slack_amy_channel.oauth.client_secret_ref"
+        ),
         client_secret_env=_str_or_none(
             sec.get("client_secret_env"), "slack_amy_channel.oauth.client_secret_env"
         ),
@@ -1339,6 +1641,7 @@ def _parse_slack_amy_channel(
             "lookback_hours",
             "history_limit",
             "api_base_url",
+            "token_ref",
             "token_env",
             "token_cmd",
             "workspace_domain",
@@ -1418,6 +1721,7 @@ def _parse_slack_amy_channel(
         )
         .strip()
         .rstrip("/"),
+        token_ref=_str_or_none(sec.get("token_ref"), "slack_amy_channel.token_ref"),
         token_env=_str_or_none(sec.get("token_env"), "slack_amy_channel.token_env"),
         token_cmd=_str_tuple(sec.get("token_cmd"), "slack_amy_channel.token_cmd"),
         workspace_domain=workspace_domain,
@@ -1530,6 +1834,7 @@ def _parse_github(raw: Any) -> GitHubConfig:
             "enabled",
             "poll_interval_seconds",
             "api_base_url",
+            "token_ref",
             "token_env",
             "token_cmd",
             "use_gh_cli",
@@ -1547,6 +1852,14 @@ def _parse_github(raw: Any) -> GitHubConfig:
         }
     )
     _check_known_keys(sec, allowed, "github")
+    token_ref = _str_or_none(sec.get("token_ref"), "github.token_ref")
+    if "token_env" in sec:
+        token_env = _str_or_none(sec.get("token_env"), "github.token_env")
+    elif token_ref is not None:
+        token_env = None
+    else:
+        token_env = "GITHUB_TOKEN"
+
     return GitHubConfig(
         enabled=_bool_val(sec.get("enabled"), "github.enabled", False),
         poll_interval_seconds=_int_val(
@@ -1555,9 +1868,8 @@ def _parse_github(raw: Any) -> GitHubConfig:
         api_base_url=_str_val(
             sec.get("api_base_url"), "github.api_base_url", "https://api.github.com"
         ).rstrip("/"),
-        token_env=_str_or_none(sec.get("token_env"), "github.token_env")
-        if "token_env" in sec
-        else "GITHUB_TOKEN",
+        token_ref=token_ref,
+        token_env=token_env,
         token_cmd=_str_tuple(sec.get("token_cmd"), "github.token_cmd"),
         use_gh_cli=_bool_val(sec.get("use_gh_cli"), "github.use_gh_cli", False),
         username=_str_val(sec.get("username"), "github.username", ""),
@@ -1588,6 +1900,7 @@ def _parse_calendar(raw: Any, base_dir: Path | None) -> CalendarConfig:
             "enabled",
             "poll_interval_seconds",
             "feeds",
+            "token_ref",
             "token_env",
             "token_cmd",
             "lookahead_hours",
@@ -1611,6 +1924,7 @@ def _parse_calendar(raw: Any, base_dir: Path | None) -> CalendarConfig:
             sec.get("poll_interval_seconds"), "calendar.poll_interval_seconds", 300
         ),
         feeds=feeds,
+        token_ref=_str_or_none(sec.get("token_ref"), "calendar.token_ref"),
         token_env=_str_or_none(sec.get("token_env"), "calendar.token_env"),
         token_cmd=_str_tuple(sec.get("token_cmd"), "calendar.token_cmd"),
         lookahead_hours=_int_val(sec.get("lookahead_hours"), "calendar.lookahead_hours", 24),
@@ -1637,8 +1951,10 @@ def _parse_email(raw: Any) -> EmailConfig:
             "host",
             "port",
             "username",
+            "password_ref",
             "password_env",
             "password_cmd",
+            "token_ref",
             "token_env",
             "token_cmd",
             "folder",
@@ -1658,8 +1974,10 @@ def _parse_email(raw: Any) -> EmailConfig:
         host=_str_val(sec.get("host"), "email.host", ""),
         port=_int_val(sec.get("port"), "email.port", 993),
         username=_str_val(sec.get("username"), "email.username", ""),
+        password_ref=_str_or_none(sec.get("password_ref"), "email.password_ref"),
         password_env=_str_or_none(sec.get("password_env"), "email.password_env"),
         password_cmd=_str_tuple(sec.get("password_cmd"), "email.password_cmd"),
+        token_ref=_str_or_none(sec.get("token_ref"), "email.token_ref"),
         token_env=_str_or_none(sec.get("token_env"), "email.token_env"),
         token_cmd=_str_tuple(sec.get("token_cmd"), "email.token_cmd"),
         folder=_str_val(sec.get("folder"), "email.folder", "INBOX"),
@@ -1671,11 +1989,73 @@ def _parse_email(raw: Any) -> EmailConfig:
     )
 
 
+def resolve_shared_kaban_url(
+    *,
+    config_path: Path | None = None,
+    environ: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> str | None:
+    """Resolve Kaban server URL from shared Databeets `config.toml` if present."""
+    env = os.environ if environ is None else environ
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(path: Path) -> None:
+        resolved = path.expanduser()
+        if resolved not in seen:
+            seen.add(resolved)
+            candidates.append(resolved)
+
+    databeets_cfg = env.get("DATABEETS_CONFIG", "").strip()
+    if databeets_cfg:
+        _add(Path(databeets_cfg))
+    if config_path is not None:
+        _add(config_path.parent / "config.toml")
+    if not databeets_cfg:
+        xdg = env.get("XDG_CONFIG_HOME", "").strip()
+        if xdg:
+            _add(Path(xdg) / "databeets" / "config.toml")
+        else:
+            base_home = Path.home() if home is None else home
+            _add(base_home / ".config" / "databeets" / "config.toml")
+
+    for candidate in candidates:
+        if not candidate.is_file():
+            continue
+        try:
+            raw_text = candidate.read_text(encoding="utf-8")
+            parsed = tomllib.loads(raw_text)
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            raise ConfigError(f"failed to load shared config {candidate}: {exc}") from None
+        if not isinstance(parsed, Mapping):
+            continue
+        top_url = parsed.get("url")
+        if isinstance(top_url, str) and top_url.strip():
+            return top_url.strip().rstrip("/")
+        if top_url is not None:
+            raise ConfigError(
+                f"shared config {candidate}: url must be string, got {type(top_url).__name__}"
+            )
+        client = parsed.get("client")
+        if isinstance(client, Mapping):
+            client_url = client.get("url")
+            if isinstance(client_url, str) and client_url.strip():
+                return client_url.strip().rstrip("/")
+            if client_url is not None:
+                raise ConfigError(
+                    f"shared config {candidate}: client.url must be string, "
+                    f"got {type(client_url).__name__}"
+                )
+    return None
+
+
 def parse_config_dict(
     data: Mapping[str, Any],
     *,
     config_path: Path | None = None,
     validate: bool = True,
+    environ: Mapping[str, str] | None = None,
+    home: Path | None = None,
 ) -> InletsConfig:
     """Build and optionally validate an InletsConfig from a parsed TOML/YAML mapping."""
     allowed_top = frozenset(
@@ -1704,17 +2084,40 @@ def parse_config_dict(
     _reject_plaintext_secrets("kaban", kaban_raw)
     _check_known_keys(
         kaban_raw,
-        frozenset({"url", "actor", "token_env", "token_cmd", "token_file", "timeout_seconds"}),
+        frozenset(
+            {
+                "url",
+                "actor",
+                "token_ref",
+                "token_env",
+                "token_cmd",
+                "token_file",
+                "timeout_seconds",
+            }
+        ),
         "kaban",
     )
     token_file_raw = _str_or_none(kaban_raw.get("token_file"), "kaban.token_file")
     token_file = _resolve_path(token_file_raw, base_dir) if token_file_raw else None
 
+    if "url" in kaban_raw and kaban_raw.get("url") is not None:
+        kaban_url = _str_val(kaban_raw.get("url"), "kaban.url", "http://127.0.0.1:4180").rstrip(
+            "/"
+        )
+    else:
+        shared_url = resolve_shared_kaban_url(
+            config_path=config_path,
+            environ=environ,
+            home=home,
+        )
+        kaban_url = (shared_url or "http://127.0.0.1:4180").rstrip("/")
+
     kaban = KabanConfig(
-        url=_str_val(kaban_raw.get("url"), "kaban.url", "http://127.0.0.1:4180").rstrip("/"),
+        url=kaban_url,
         actor=_str_or_none(kaban_raw.get("actor"), "kaban.actor")
         if "actor" in kaban_raw
         else "agent:inlet",
+        token_ref=_str_or_none(kaban_raw.get("token_ref"), "kaban.token_ref"),
         token_env=_str_or_none(kaban_raw.get("token_env"), "kaban.token_env"),
         token_cmd=_str_tuple(kaban_raw.get("token_cmd"), "kaban.token_cmd"),
         token_file=token_file,
@@ -1746,7 +2149,13 @@ def parse_config_dict(
     return cfg
 
 
-def load_config(path: str | Path, *, validate: bool = True) -> InletsConfig:
+def load_config(
+    path: str | Path,
+    *,
+    validate: bool = True,
+    environ: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> InletsConfig:
     """Load configuration from `.toml` (zero dependencies) or optional `.yaml`/`.yml`."""
     config_path = Path(path).expanduser().resolve()
     if not config_path.is_file():
@@ -1775,4 +2184,10 @@ def load_config(path: str | Path, *, validate: bool = True) -> InletsConfig:
         except tomllib.TOMLDecodeError as exc:
             raise ConfigError(f"invalid TOML in {config_path}: {exc}") from None
 
-    return parse_config_dict(data, config_path=config_path, validate=validate)
+    return parse_config_dict(
+        data,
+        config_path=config_path,
+        validate=validate,
+        environ=environ,
+        home=home,
+    )

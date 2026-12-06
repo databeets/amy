@@ -1,20 +1,23 @@
 # Amy Inlets configuration example (zero plaintext secrets; zero external dependencies).
 #
 # Quick start:
-#   cp inlets/examples/inlets.toml /path/to/amy-inlets/inlets.toml
-#   chmod 600 /path/to/amy-inlets/inlets.toml
-#   amy-inlets validate --config /path/to/amy-inlets/inlets.toml
-#   amy-inlets run --config /path/to/amy-inlets/inlets.toml --once --dry-run
+#   mkdir -p ~/.config/databeets
+#   cp inlets/examples/inlets.toml ~/.config/databeets/inlets.toml
+#   chmod 600 ~/.config/databeets/inlets.toml
+#   amy-inlets validate
+#   amy-inlets run --once --dry-run
 
-state_dir = "./state"
+state_dir = "~/.local/share/databeets/inlets"
 timezone = "local" # Or an IANA zone such as "America/New_York" or "UTC"
 poll_interval_seconds = 60
 log_level = "INFO"
 
 [kaban]
+# Inherits top-level `url` (or `[client].url`) from `~/.config/databeets/config.toml` when omitted.
 url = "http://127.0.0.1:4180"
 actor = "agent:inlet"
 # Optional bearer auth when Kaban actor identity is enabled:
+# token_ref = "keychain:databeets.kaban/inlets"
 # token_env = "KABAN_TOKEN"
 # token_cmd = ["security", "find-generic-password", "-s", "kaban-inlets", "-w"]
 # token_file = "/path/to/kaban/inlets.token"
@@ -38,7 +41,7 @@ cadence = "daily"
 weekdays_only = true
 at = "08:00"
 board = "amy"
-lane = "inbox"
+lane = "process"
 type = "duty:morning"
 impact = 2
 urgency = 2
@@ -52,7 +55,7 @@ cadence = "daily"
 weekdays_only = true
 at = "17:30"
 board = "amy"
-lane = "inbox"
+lane = "process"
 type = "duty:evening"
 impact = 2
 urgency = 1
@@ -66,7 +69,7 @@ cadence = "weekly"
 weekday = "fri"
 at = "15:00"
 board = "amy"
-lane = "inbox"
+lane = "process"
 type = "duty:weekly-review"
 impact = 3
 urgency = 2
@@ -82,7 +85,7 @@ cadence = "weekly"
 weekday = "mon"
 at = "08:30"
 board = "amy"
-lane = "inbox"
+lane = "process"
 type = "duty:project-watchdog"
 impact = 2
 urgency = 2
@@ -114,8 +117,10 @@ body = "Run incident-audit across postmortems/ for {month}: surface systemic pat
 enabled = false
 poll_interval_seconds = 300
 api_base_url = "https://slack.com/api"
+# token_ref = "keychain:databeets.inlets/slack-bot"
 token_env = "SLACK_BOT_TOKEN"
 # token_cmd = ["security", "find-generic-password", "-s", "amy-slack-token", "-w"]
+# app_token_ref = "keychain:databeets.inlets/slack-app"
 # app_token_env = "SLACK_APP_TOKEN" # Optional Socket Mode app token (xapp-...)
 user_id = "" # Optional; auto-resolved via auth.test when empty
 poll_saved = true
@@ -153,6 +158,7 @@ lane = "active"
 [slack_realtime]
 enabled = false
 api_base_url = "https://slack.com/api"
+# token_ref = "keychain:databeets.inlets/slack-user"
 token_env = "SLACK_USER_TOKEN"
 # token_cmd = ["security", "find-generic-password", "-s", "amy-slack-user-token", "-w"]
 self_user_id = "" # Optional; auto-resolved via auth.test when empty
@@ -203,6 +209,7 @@ watermark_overlap_seconds = 300 # Lookback overlap behind persisted contiguous w
 
 # --- Web API backend settings (used when backend = "web_api") ---
 api_base_url = "https://slack.com/api"
+# token_ref = "keychain:databeets.inlets/slack-channel"
 # token_env = "SLACK_BOT_TOKEN" # Also optional bearer token for MCP proxies
 # token_cmd = ["security", "find-generic-password", "-s", "amy-slack-channel-token", "-w"]
 
@@ -257,12 +264,14 @@ emoji_arg = "name"
 
 # Optional OAuth 2.1 + PKCE settings for Streamable HTTP MCP endpoints (e.g. mcp_url = "https://mcp.example.com/mcp").
 # By default, `backend = "mcp"` automatically uses Amy's saved OAuth grant whenever no static
-# `token_env`, `token_cmd`, or `Authorization` entry in `mcp_headers` is configured.
-# Run `amy-inlets auth slack-amy-channel login --config /path/to/inlets.toml` to authenticate.
-# OAuth tokens are stored in macOS Keychain (`amy-inlets.mcp-oauth`, or `0o600` JSON file on Linux) — never in `inlets.toml`.
+# `token_ref`, `token_env`, `token_cmd`, or `Authorization` entry in `mcp_headers` is configured.
+# Run `amy-inlets auth slack-amy-channel login` to authenticate.
+# OAuth tokens are stored in macOS Keychain (`databeets.inlets`, with automatic fallback read/delete
+# from legacy `amy-inlets.mcp-oauth`, or a `0o600` JSON file on Linux) — never in `inlets.toml`.
 # [slack_amy_channel.oauth]
 # enabled = true # Omit for auto mode, true to require OAuth, or false to disable OAuth
 # client_id = "" # Optional pre-registered OAuth client ID (defaults to RFC 7591 Dynamic Client Registration)
+# client_secret_ref = "keychain:databeets.inlets/mcp-client-secret" # Requires client_id
 # client_secret_env = "MCP_OAUTH_CLIENT_SECRET" # Optional confidential client secret env var (requires client_id)
 # client_secret_cmd = ["security", "find-generic-password", "-s", "amy-mcp-client-secret", "-w"]
 # scopes = [] # Optional OAuth scopes; defaults to server/WWW-Authenticate metadata scopes
@@ -272,8 +281,8 @@ emoji_arg = "name"
 # callback_path = "/callback"
 # login_timeout_seconds = 180.0
 # token_store = "auto" # "auto" (macOS Keychain on macOS, private file elsewhere), "keychain", or "file"
-# keychain_service = "amy-inlets.mcp-oauth"
-# token_file = "./state/mcp-oauth-tokens.json" # Used when token_store = "file" (or non-macOS "auto")
+# keychain_service = "databeets.inlets"
+# token_file = "~/.local/share/databeets/inlets/mcp-oauth-tokens.json" # Used when token_store = "file" (or non-macOS "auto")
 
 # ---------------------------------------------------------------------------
 # GitHub PR & Schema Radar
@@ -284,6 +293,7 @@ emoji_arg = "name"
 enabled = false
 poll_interval_seconds = 300
 api_base_url = "https://api.github.com" # Or https://github.example.com/api/v3
+# token_ref = "keychain:databeets.inlets/github"
 token_env = "GITHUB_TOKEN"
 # token_cmd = ["gh", "auth", "token"]
 use_gh_cli = false # Optional fallback to `gh api`
@@ -316,6 +326,7 @@ max_prs_per_repo = 30
 enabled = false
 poll_interval_seconds = 300
 feeds = [] # e.g. ["https://calendar.example.com/private/basic.ics", "/path/to/work.ics"]
+# token_ref = "keychain:databeets.inlets/calendar"
 # token_env = "CALENDAR_FEED_TOKEN"
 lookahead_hours = 24
 skip_declined = true
@@ -338,6 +349,7 @@ poll_interval_seconds = 300
 host = "imap.example.com"
 port = 993
 username = "engineer@example.com"
+# password_ref = "keychain:databeets.inlets/imap"
 password_env = "IMAP_PASSWORD"
 # password_cmd = ["security", "find-generic-password", "-s", "amy-imap-password", "-w"]
 folder = "INBOX"

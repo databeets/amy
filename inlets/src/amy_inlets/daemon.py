@@ -48,12 +48,20 @@ class _InletSlot:
 
 
 def build_kaban_client(config: InletsConfig) -> KabanClient:
-    """Construct a KabanClient using secrets resolved strictly via env/cmd/file."""
+    """Construct a KabanClient using secrets resolved strictly via token_ref/env/cmd/file."""
+    base_dir = config.config_path.parent if config.config_path is not None else None
     token = resolve_secret(
+        ref=config.kaban.token_ref,
         env_name=config.kaban.token_env,
         cmd=config.kaban.token_cmd,
         file_path=config.kaban.token_file,
-        required=bool(config.kaban.token_env or config.kaban.token_cmd or config.kaban.token_file),
+        base_dir=base_dir,
+        required=bool(
+            config.kaban.token_ref
+            or config.kaban.token_env
+            or config.kaban.token_cmd
+            or config.kaban.token_file
+        ),
         label="kaban.token",
     )
     return KabanClient(
@@ -68,6 +76,7 @@ def _build_slots(
     config: InletsConfig, only_inlets: Sequence[str] | None = None
 ) -> list[_InletSlot]:
     selected = set(only_inlets) if only_inlets else set(INLET_NAMES)
+    base_dir = config.config_path.parent if config.config_path is not None else None
     slots: list[_InletSlot] = []
 
     if "scheduler" in selected and any(r.enabled for r in config.recurrence):
@@ -83,8 +92,10 @@ def _build_slots(
 
         def _make_slack() -> Inlet:
             token = resolve_secret(
+                ref=config.slack.token_ref,
                 env_name=config.slack.token_env,
                 cmd=config.slack.token_cmd,
+                base_dir=base_dir,
                 required=True,
                 label="slack.token",
             )
@@ -112,8 +123,10 @@ def _build_slots(
 
         def _make_github() -> Inlet:
             token = resolve_secret(
+                ref=config.github.token_ref,
                 env_name=config.github.token_env,
                 cmd=config.github.token_cmd,
+                base_dir=base_dir,
                 required=not config.github.use_gh_cli,
                 label="github.token",
             )
@@ -131,8 +144,10 @@ def _build_slots(
 
         def _make_calendar() -> Inlet:
             token = resolve_secret(
+                ref=config.calendar.token_ref,
                 env_name=config.calendar.token_env,
                 cmd=config.calendar.token_cmd,
+                base_dir=base_dir,
                 required=False,
                 label="calendar.token",
             )
@@ -150,8 +165,10 @@ def _build_slots(
 
         def _make_email() -> Inlet:
             secret = resolve_secret(
+                ref=config.email.password_ref or config.email.token_ref,
                 env_name=config.email.password_env or config.email.token_env,
                 cmd=config.email.password_cmd or config.email.token_cmd,
+                base_dir=base_dir,
                 required=True,
                 label="email.password",
             )
