@@ -36,16 +36,16 @@ Present a structured, evidence-backed review:
 4. **Proposed Themes for Next Week (Max 3)**:
    - Propose 2–3 high-leverage themes tied directly to starved or critical goals in `goals.md`, plus 1 explicit thing to say "no" to next week.
 
-### Step 2: Interactive Refinement & Cleanup Decisions
-Walk through the stale list and next week's themes with the user. Confirm:
+### Step 2: Interactive Refinement & Adjustments
+Walk through the stale list and next week's themes with the user, inviting adjustments to:
 - Which stale cards to close (`done`, or `archive` on `factory`), defer (`later` on `amy`, `waiting` or `backlog` on `personal`/`reviews`/`projects`/`factory`), or re-score.
 - Whether `goals.md` or `ownership.md` needs any updates based on reality.
 - Which cards to seed or promote for Monday morning.
 
-### Step 3: Execute Approved Updates
-Only after user approval:
-- Close (`done`, or `archive` on `factory`), move, or edit confirmed Kaban cards using `kaban card edit` (with `--revision`), `kaban card move`, and `kaban card add`.
-- Update `goals.md` or `ownership.md` if explicitly agreed.
+### Step 3: Execute Weekly Updates
+Tidy obvious stale cards, update weekly priorities/themes, and write the weekly rollup directly — note every card change clearly so the user can adjust or undo:
+- Close (`done`, or `archive` on `factory`), move, or edit stale or prioritized Kaban cards using `kaban card edit` (with `--revision`), `kaban card move`, and `kaban card add`.
+- Update `goals.md` or `ownership.md` when agreed with the user.
 - Write a concise weekly rollup at `daily/YYYY-W##-review.md` (ISO week) or append a `## Weekly Review` section to Friday's `daily/YYYY-MM-DD.md` containing:
   - Goal Scorecard
   - Key Wins & Decisions
@@ -55,5 +55,5 @@ Only after user approval:
 ## Hard Guardrails
 - **NEVER** send email, Slack/chat messages, or calendar invites. Any drafted follow-up or weekly status update must be labeled `DRAFT — DO NOT AUTO-SEND`.
 - **NEVER** run `git push`.
-- **NEVER** close, edit, or move Kaban cards without explicit user confirmation.
+- Local Kaban tidying (closing, deferring, or re-scoring stale cards; seeding next week's cards) and writing weekly review notes are reversible and may be applied directly without waiting for confirmation — summarize changes clearly so the user can adjust or undo, and ask before making non-obvious priority or goal shifts.
 - If invoked unexpectedly in a headless `kaban-dispatcher` run (`$KABAN_RUN` is set), stop immediately and report `failed --note "amy-weekly is an interactive ritual and cannot run headlessly"`.

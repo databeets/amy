@@ -182,10 +182,9 @@ doc_fetch_cmd = [] # Optional local Markdown scraper command, e.g. ["doc-to-md"]
 # Dumb capture-queue architecture:
 #   - Captures every eligible message verbatim with a Slack Source Envelope
 #     and Message Snapshot onto `target_board` (`amy`).
-#   - In `amy` v2 (`inbox -> process -> done`), set `default_lane = "process"`
-#     and `card_type = "slack-amy"` for trusted `#amy` auto-pickup via
-#     `skills_by_type` -> `amy-slack-intake` (or keep `default_lane = "inbox"`
-#     for manual staging before moving to `process` / `amy` v1 triage).
+#   - By default (`default_lane = "process"`, `card_type = "slack-amy"`),
+#     captures go straight to `amy/process` for auto-pickup via `skills_by_type`
+#     -> `amy-slack-intake` (set `default_lane = "inbox"` for manual staging).
 #   - No urgency/task inference, no thread replies, no reaction removals, and
 #     no completion sync in `amy-inlets` — `amy-slack-intake` handles triage,
 #     personal/reading-list creation, and the final `:white_check_mark:` ack.
@@ -219,14 +218,11 @@ mcp_url = "http://127.0.0.1:4190/slack/mcp"
 timeout_seconds = 15.0
 
 # --- Kaban capture-queue routing ---
-# Defaults below preserve `amy` v1 / manual-staging compatibility (`inbox` + `note`).
-# For `amy` v2 trusted `#amy` capture-queue auto-pickup (`skills_by_type` -> `amy-slack-intake`):
-#   target_board = "amy"
-#   default_lane = "process" # Trusted `#amy` auto-pickup (use "inbox" for manual staging)
-#   card_type = "slack-amy"  # Routes to `amy-slack-intake` (unmapped types use `amy-process`)
+# Defaults route `#amy` captures directly into `amy` v2 (`process` + `slack-amy` -> `amy-slack-intake`).
+# Set `default_lane = "inbox"` if you want manual staging before moving cards to `process`.
 target_board = "amy"
-default_lane = "inbox" # Set "process" for trusted `#amy` auto-pickup (amy v2) or "inbox" for manual staging
-card_type = "note" # Set "slack-amy" on amy v2 so `process` dispatches `amy-slack-intake`
+default_lane = "process" # Trusted `#amy` auto-pickup (set "inbox" for manual staging)
+card_type = "slack-amy" # Routes to `amy-slack-intake` (unmapped types use `amy-process`)
 
 # --- Durable-capture-first Slack acknowledgement reaction ---
 capture_emoji = "inbox_tray"

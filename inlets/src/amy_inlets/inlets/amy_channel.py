@@ -285,15 +285,11 @@ class AmyChannelInlet:
         backend: SlackChannelBackend,
         kaban_client: KabanClient | None = None,
         store: DedupStore | None = None,
-        kaban_web_url: str | None = None,
     ) -> None:
         self.config = config
         self.backend = backend
         self.kaban_client = kaban_client
         self.store = store
-        self.kaban_web_url = (config.kaban_web_url or kaban_web_url or "").strip().rstrip(
-            "/"
-        ) or None
         self.poll_interval_seconds = config.poll_interval_seconds
 
     def _watermark_key(self) -> str:
@@ -770,13 +766,11 @@ def build_amy_channel_inlet(
         if backend is not None
         else build_amy_channel_backend(ac, state_dir=config.state_dir, base_dir=base_dir)
     )
-    web_url = ac.kaban_web_url or config.kaban.url
     return AmyChannelInlet(
         ac,
         backend=active_backend,
         kaban_client=kaban_client,
         store=store,
-        kaban_web_url=web_url,
     )
 
 

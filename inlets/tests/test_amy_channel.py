@@ -614,8 +614,8 @@ class AmyChannelTests(unittest.TestCase):
                 self.assertEqual(len(amy_cards), 1)
                 card = amy_cards[0]
                 self.assertEqual(card["board"], "amy")
-                self.assertEqual(card["lane"], "inbox")
-                self.assertEqual(card["type"], "note")
+                self.assertEqual(card["lane"], "process")
+                self.assertEqual(card["type"], "slack-amy")
                 self.assertEqual(card["external_ref"], "slack-amy:C_AMY:1700001000.000100")
                 self.assertIsNone(card["urgency"])
                 self.assertEqual(card["title"], "Redacted message text")
@@ -680,17 +680,15 @@ class AmyChannelTests(unittest.TestCase):
                 mcp_state.history_responder = lambda _args: _real_mcp_read_channel_result(
                     mixed_text
                 )
-                cfg_with_legacy_urgent = SlackAmyChannelConfig(
+                cfg_mixed = SlackAmyChannelConfig(
                     enabled=True,
                     backend="mcp",
                     channel_id="C_AMY",
                     mcp_url=mcp_srv.mcp_url,
                     mcp=tools,
-                    urgent_lane="up-next",
-                    urgent_keywords=("urgent", "p0"),
                 )
                 inlet_mixed = AmyChannelInlet(
-                    cfg_with_legacy_urgent,
+                    cfg_mixed,
                     backend=backend,
                     kaban_client=kaban_client,
                     store=store,
@@ -702,7 +700,8 @@ class AmyChannelTests(unittest.TestCase):
 
                 by_ref = {c["external_ref"]: c for c in kaban_state.cards["amy"].values()}
                 thread_card = by_ref["slack-amy:C_AMY:1700001005.000100"]
-                self.assertEqual(thread_card["lane"], "inbox")
+                self.assertEqual(thread_card["lane"], "process")
+                self.assertEqual(thread_card["type"], "slack-amy")
                 self.assertIsNone(thread_card["urgency"])
                 self.assertIn("- **thread_ts**: `1700000900.000050`", thread_card["body"])
                 self.assertIn(
@@ -712,14 +711,16 @@ class AmyChannelTests(unittest.TestCase):
                 self.assertNotIn("alice@example.com", thread_card["body"])
 
                 empty_card = by_ref["slack-amy:C_AMY:1700001006.000100"]
-                self.assertEqual(empty_card["lane"], "inbox")
+                self.assertEqual(empty_card["lane"], "process")
+                self.assertEqual(empty_card["type"], "slack-amy")
                 self.assertIsNone(empty_card["urgency"])
                 self.assertEqual(empty_card["title"], "Slack capture (C_AMY 1700001006.000100)")
                 self.assertIn("_(empty message)_", empty_card["body"])
 
                 urgent_card = by_ref["slack-amy:C_AMY:1700001007.000100"]
                 self.assertEqual(urgent_card["title"], "URGENT P0")
-                self.assertEqual(urgent_card["lane"], "inbox")
+                self.assertEqual(urgent_card["lane"], "process")
+                self.assertEqual(urgent_card["type"], "slack-amy")
                 self.assertIsNone(urgent_card["urgency"])
 
     def test_snapshot_attachments_files_blocks_and_source_filtering(self) -> None:
@@ -806,7 +807,8 @@ class AmyChannelTests(unittest.TestCase):
                 first, second = items
                 self.assertEqual(first.external_ref, "slack-amy:C_AMY:1700001010.000100")
                 self.assertEqual(first.board, "amy")
-                self.assertEqual(first.lane, "inbox")
+                self.assertEqual(first.lane, "process")
+                self.assertEqual(first.type, "slack-amy")
                 self.assertIsNone(first.urgency)
                 self.assertIn("### Attachment 1", first.body)
                 self.assertIn("Raw attachment text", first.body)
@@ -833,7 +835,7 @@ class AmyChannelTests(unittest.TestCase):
             kaban_client = KabanClient(kaban_srv.base_url, actor="agent:inlet")
 
             with DedupStore(Path(tmp) / "dedup.db") as store:
-                # 1. Default destination: amy / inbox with inbox_tray
+                # 1. Default destination: amy / process (slack-amy) with inbox_tray
                 default_cfg = SlackAmyChannelConfig(
                     enabled=True,
                     backend="mcp",
@@ -848,7 +850,8 @@ class AmyChannelTests(unittest.TestCase):
                 self.assertEqual(len(kaban_state.cards["amy"]), 1)
                 card1 = next(iter(kaban_state.cards["amy"].values()))
                 self.assertEqual(card1["board"], "amy")
-                self.assertEqual(card1["lane"], "inbox")
+                self.assertEqual(card1["lane"], "process")
+                self.assertEqual(card1["type"], "slack-amy")
                 self.assertEqual(
                     mcp_state.added_reactions,
                     [("C_AMY", "1700001020.000100", "inbox_tray")],
@@ -877,6 +880,7 @@ class AmyChannelTests(unittest.TestCase):
                 card2 = next(iter(kaban_state.cards["personal"].values()))
                 self.assertEqual(card2["board"], "personal")
                 self.assertEqual(card2["lane"], "backlog")
+                self.assertEqual(card2["type"], "note")
                 self.assertEqual(
                     mcp_state.added_reactions[-1],
                     ("C_AMY", "1700001021.000100", "bookmark"),
@@ -1632,13 +1636,13 @@ class AmyChannelTests(unittest.TestCase):
                     ]
                     self.assertEqual(len(create_posts_after), 1)
 
-    def test_narrow_slack_writes_ignore_legacy_flags_and_respect_react_on_create_false(
+    def test_narrow_slack_writes_and_respect_react_on_create_false(
         self,
     ) -> None:
         kaban_state = FakeKabanState()
         mcp_state = _FakeMcpState()
         mcp_state.history = [
-            {"ts": "1700000500.000100", "user": "U_OWNER", "text": "Legacy flags check"}
+            {"ts": "1700000500.000100", "user": "U_OWNER", "text": "Narrow writes check"}
         ]
 
         with (
@@ -1650,20 +1654,15 @@ class AmyChannelTests(unittest.TestCase):
             kaban_client = KabanClient(kaban_srv.base_url, actor="agent:inlet")
 
             with DedupStore(Path(tmp) / "dedup.db") as store:
-                cfg_legacy = SlackAmyChannelConfig(
+                cfg_ack = SlackAmyChannelConfig(
                     enabled=True,
                     backend="mcp",
                     channel_id="C_AMY",
                     mcp_url=mcp_srv.mcp_url,
                     react_on_create=True,
-                    reply_in_thread=True,
-                    sync_status_reactions=True,
-                    replace_processed_emoji=True,
-                    reply_on_status_change=True,
-                    kaban_web_url="https://kaban.example.com",
                 )
                 inlet = AmyChannelInlet(
-                    cfg_legacy, backend=backend, kaban_client=kaban_client, store=store
+                    cfg_ack, backend=backend, kaban_client=kaban_client, store=store
                 )
                 s1 = inlet.run_once()
                 self.assertTrue(s1.ok)
@@ -1698,8 +1697,6 @@ class AmyChannelTests(unittest.TestCase):
                     channel_id="C_AMY",
                     mcp_url=mcp_srv.mcp_url,
                     react_on_create=False,
-                    reply_in_thread=True,
-                    sync_status_reactions=True,
                 )
                 inlet_quiet = AmyChannelInlet(
                     cfg_quiet, backend=backend, kaban_client=kaban_client, store=store
@@ -1716,8 +1713,8 @@ class AmyChannelTests(unittest.TestCase):
         example_cfg = load_config(example_path)
         self.assertFalse(example_cfg.slack_amy_channel.enabled)
         self.assertEqual(example_cfg.slack_amy_channel.target_board, "amy")
-        self.assertEqual(example_cfg.slack_amy_channel.card_type, "note")
-        self.assertEqual(example_cfg.slack_amy_channel.default_lane, "inbox")
+        self.assertEqual(example_cfg.slack_amy_channel.card_type, "slack-amy")
+        self.assertEqual(example_cfg.slack_amy_channel.default_lane, "process")
         self.assertEqual(example_cfg.slack_amy_channel.effective_capture_emoji, "inbox_tray")
         self.assertEqual(example_cfg.slack_amy_channel.max_pages, 20)
         self.assertEqual(example_cfg.slack_amy_channel.watermark_overlap_seconds, 300)
@@ -1739,10 +1736,9 @@ class AmyChannelTests(unittest.TestCase):
                     "enabled": True,
                     "backend": "invalid",
                     "channel_id": "",
-                    "source_link_mode": "unknown",
-                    "processed_emoji": "white_check_mark",
-                    "completed_emoji": "white_check_mark",
-                    "discarded_emoji": "",
+                    "default_lane": "",
+                    "card_type": "",
+                    "processed_emoji": "",
                 }
             },
             validate=False,
@@ -1750,8 +1746,9 @@ class AmyChannelTests(unittest.TestCase):
         errs = "\n".join(validate_config(bad_cfg))
         self.assertIn("slack_amy_channel.backend:", errs)
         self.assertIn("slack_amy_channel.channel_id:", errs)
-        self.assertIn("slack_amy_channel.source_link_mode:", errs)
-        self.assertIn("slack_amy_channel.discarded_emoji:", errs)
+        self.assertIn("slack_amy_channel.default_lane:", errs)
+        self.assertIn("slack_amy_channel.card_type:", errs)
+        self.assertIn("slack_amy_channel.processed_emoji:", errs)
 
         bad_mcp_cfg = parse_config_dict(
             {
@@ -1904,7 +1901,8 @@ target_board = "personal"
                 self.assertEqual(stats1.cards_created, 2)
                 by_ref = {c["external_ref"]: c for c in kaban_state.cards["amy"].values()}
                 card = by_ref["slack-amy:C_AMY:1700000900.000100"]
-                self.assertEqual(card["lane"], "inbox")
+                self.assertEqual(card["lane"], "process")
+                self.assertEqual(card["type"], "slack-amy")
                 self.assertIsNone(card["urgency"])
                 self.assertEqual(
                     card["source"],

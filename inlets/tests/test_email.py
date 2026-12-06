@@ -115,12 +115,17 @@ class EmailTests(unittest.TestCase):
         plain_card = by_ref["mail:budget-123@mail.example.com"]
         self.assertEqual(plain_card.board, "amy")
         self.assertEqual(plain_card.lane, "inbox")
+        self.assertEqual(plain_card.source, "email://budget-123@mail.example.com")
         self.assertIn("Action needed: Q1 budget sign-off", plain_card.title)
         self.assertIn("Alice Türing", plain_card.body)
         self.assertIn("Please approve the Q1 compute budget by Thursday.", plain_card.body)
 
         html_cards = [i for k, i in by_ref.items() if k.startswith("mail:sha256-")]
         self.assertEqual(len(html_cards), 1)
+        self.assertEqual(
+            html_cards[0].source,
+            f"email://{html_cards[0].external_ref.removeprefix('mail:')}",
+        )
         self.assertIn("TLS cert for api.example.com expires in 14 days.", html_cards[0].body)
         self.assertNotIn("alert(1)", html_cards[0].body)
         self.assertNotIn("color:red", html_cards[0].body)

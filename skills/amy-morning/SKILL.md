@@ -34,17 +34,17 @@ Do **not** ask open-ended "What do you want to do today?" questions. Open with a
 4. **Suggested Defers / Delegations**:
    - Call out 1–3 tempting items that align with Non-Goals or low leverage and should be deferred (`later` on `amy`, `waiting`/`backlog` on `personal`/`reviews`/`projects`, or closed as `done`) or delegated using `ownership.md`.
 
-### Step 2: Interactive Refinement
-Ask the user to react to the proposed Top 3, add any meetings/constraints not visible in the repo, and confirm which card updates to execute. Iterate concisely until the user approves the plan.
+### Step 2: Interactive Review & Adjustments
+Invite the user to react to the proposed Top 3, add any meetings/constraints not visible in the repo, and adjust or override any card updates or deferrals.
 
-### Step 3: Execute Approved Kaban Updates
-Only after the user confirms:
+### Step 3: Update Kaban Priorities & Cards
+Apply reversible local updates directly and note every change so the user can adjust or override:
 - Update `impact`, `urgency`, or `goal` on prioritized cards:
   ```sh
   kaban card edit <card-id> --board <board> --revision <rev> --impact 3 --urgency 3 --goal "G1"
   ```
   (Or MCP `edit_card` with the card's current `revision`.)
-- Move approved cards between owner-allowed lanes if requested (e.g., on `amy`: `inbox` -> `process`, `later`, or `done`; on `personal`/`reviews`/`projects`: `inbox`/`backlog` -> `up-next`/`waiting`/`done`; or answer open agent questions via `kaban card comment <id> --board <board> --answers <comment-id> --text "..."`).
+- Move prioritized or deferred cards between owner-allowed lanes (e.g., on `amy`: `inbox` -> `process`, `later`, or `done`; on `personal`/`reviews`/`projects`: `inbox`/`backlog` -> `up-next`/`waiting`/`done`; or answer open agent questions via `kaban card comment <id> --board <board> --answers <comment-id> --text "..."`).
 - Add any new capture cards the user dictated via `kaban card add "<title>" --board <board> ...`.
 
 ### Step 4: Write or Update `daily/YYYY-MM-DD.md`
@@ -69,5 +69,5 @@ Write (or update the `## Morning Plan` section of) `daily/YYYY-MM-DD.md` using t
 ## Hard Guardrails
 - **NEVER** send email, Slack/chat messages, or calendar invites. Any message drafted during the ritual must be marked `DRAFT — DO NOT AUTO-SEND`.
 - **NEVER** run `git push` or modify remote repositories.
-- **NEVER** mutate Kaban cards (edit, move, create) without user confirmation during this interactive ritual.
+- Local Kaban updates (editing priorities, moving cards, adding capture cards) and writing `daily/YYYY-MM-DD.md` are reversible and do not require prior confirmation — list what changed clearly so the user can adjust or override; ask first only for genuine judgment calls or destructive actions.
 - If invoked unexpectedly in a headless `kaban-dispatcher` run (`$KABAN_RUN` is set), stop immediately and report `failed --note "amy-morning is an interactive ritual and cannot run headlessly"`.

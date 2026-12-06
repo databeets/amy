@@ -88,6 +88,11 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(cfg.calendar.board, "amy")
         self.assertEqual(cfg.calendar.lane, "inbox")
 
+        self.assertEqual(SlackAmyChannelConfig().default_lane, "process")
+        self.assertEqual(SlackAmyChannelConfig().card_type, "slack-amy")
+        self.assertEqual(cfg.slack_amy_channel.default_lane, "process")
+        self.assertEqual(cfg.slack_amy_channel.card_type, "slack-amy")
+
         self.assertEqual(EmailConfig().lane, "inbox")
         self.assertEqual(cfg.email.board, "amy")
         self.assertEqual(cfg.email.lane, "inbox")
@@ -469,16 +474,12 @@ token_file = "tokens/mcp-oauth.json"
         parsed_empty = parse_config_dict({})
         for ac in (default_cfg, parsed_empty.slack_amy_channel):
             self.assertEqual(ac.target_board, "amy")
-            self.assertEqual(ac.default_lane, "inbox")
-            self.assertEqual(ac.card_type, "note")
+            self.assertEqual(ac.default_lane, "process")
+            self.assertEqual(ac.card_type, "slack-amy")
             self.assertIsNone(ac.capture_emoji)
             self.assertEqual(ac.effective_capture_emoji, "inbox_tray")
             self.assertEqual(ac.max_pages, 20)
             self.assertEqual(ac.watermark_overlap_seconds, 300)
-            self.assertFalse(ac.reply_in_thread)
-            self.assertFalse(ac.sync_status_reactions)
-            self.assertFalse(ac.replace_processed_emoji)
-            self.assertFalse(ac.reply_on_status_change)
             self.assertEqual(ac.mcp.cursor_arg, "cursor")
             self.assertEqual(ac.mcp.latest_arg, "latest")
             self.assertEqual(ac.mcp.response_format_arg, "response_format")
@@ -496,20 +497,7 @@ mcp_url = "https://mcp.example.com/mcp"
 capture_emoji = ":bookmark:"
 max_pages = 5
 watermark_overlap_seconds = 60
-urgent_lane = "up-next"
-urgent_keywords = ["urgent", "p0"]
-source_link_mode = "both"
-fetch_original_thread = true
-kaban_web_url = "https://kaban.example.com"
 processed_emoji = ":inbox_tray:"
-completed_emoji = ":white_check_mark:"
-discarded_emoji = ":wastebasket:"
-reply_in_thread = true
-sync_status_reactions = true
-replace_processed_emoji = true
-reply_on_status_change = true
-completed_lanes = ["done"]
-discarded_lanes = ["wont-do"]
 
 [slack_amy_channel.mcp]
 history_tool = "slack_slack_read_channel"
@@ -562,6 +550,27 @@ watermark_overlap_seconds = 0
             self.assertEqual(legacy_cfg.slack_amy_channel.effective_capture_emoji, "eyes")
             self.assertEqual(legacy_cfg.slack_amy_channel.watermark_overlap_seconds, 0)
             self.assertEqual(validate_config(legacy_cfg), [])
+
+        removed_keys: dict[str, object] = {
+            "urgent_lane": "up-next",
+            "urgent_keywords": ["urgent"],
+            "source_link_mode": "original",
+            "fetch_original_thread": True,
+            "completed_emoji": "white_check_mark",
+            "discarded_emoji": "wastebasket",
+            "reply_in_thread": True,
+            "sync_status_reactions": True,
+            "replace_processed_emoji": True,
+            "reply_on_status_change": True,
+            "completed_lanes": ["done"],
+            "discarded_lanes": ["wont-do"],
+            "kaban_web_url": "https://kaban.example.com",
+        }
+        for dead_key, sample_val in removed_keys.items():
+            with self.subTest(removed_key=dead_key), self.assertRaises(ConfigError) as ctx_dead:
+                parse_config_dict({"slack_amy_channel": {dead_key: sample_val}})
+            self.assertIn("unknown configuration key", str(ctx_dead.exception))
+            self.assertIn(dead_key, str(ctx_dead.exception))
 
         bad_cfg = InletsConfig(
             slack_amy_channel=SlackAmyChannelConfig(

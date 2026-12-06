@@ -158,16 +158,7 @@ class SlackConfig:
     routes: tuple[SlackRouteRule, ...] = DEFAULT_SLACK_ROUTES
 
 
-DEFAULT_AMY_URGENT_KEYWORDS: tuple[str, ...] = (
-    "urgent",
-    "needs attention now",
-    "immediate attention",
-    "asap",
-    "p0",
-)
-
 VALID_AMY_CHANNEL_BACKENDS = frozenset({"web_api", "mcp"})
-VALID_AMY_SOURCE_LINK_MODES = frozenset({"original", "amy_channel", "both"})
 VALID_OAUTH_TOKEN_STORES = frozenset({"auto", "keychain", "file"})
 VALID_OAUTH_CALLBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -239,23 +230,10 @@ class SlackAmyChannelConfig:
     oauth: SlackMcpOAuthConfig = field(default_factory=SlackMcpOAuthConfig)
     timeout_seconds: float = 15.0
     target_board: str = "amy"
-    card_type: str = "note"
-    default_lane: str = "inbox"
-    urgent_lane: str = "up-next"
-    urgent_keywords: tuple[str, ...] = DEFAULT_AMY_URGENT_KEYWORDS
-    source_link_mode: str = "original"
-    fetch_original_thread: bool = False
-    kaban_web_url: str | None = None
+    card_type: str = "slack-amy"
+    default_lane: str = "process"
     processed_emoji: str = "inbox_tray"
-    completed_emoji: str = "white_check_mark"
-    discarded_emoji: str = "wastebasket"
     react_on_create: bool = True
-    reply_in_thread: bool = False
-    sync_status_reactions: bool = False
-    replace_processed_emoji: bool = False
-    reply_on_status_change: bool = False
-    completed_lanes: tuple[str, ...] = ("done", "archive")
-    discarded_lanes: tuple[str, ...] = ("discarded", "wont-do")
     capture_emoji: str | None = None
     max_pages: int = 20
     watermark_overlap_seconds: int = 300
@@ -800,8 +778,6 @@ def validate_config(config: InletsConfig) -> list[str]:
         errors.append(f"slack_amy_channel.api_base_url: invalid URL {ac.api_base_url!r}")
     if ac.mcp_url and not _check_http_url(ac.mcp_url):
         errors.append(f"slack_amy_channel.mcp_url: invalid URL {ac.mcp_url!r}")
-    if ac.kaban_web_url is not None and not _check_http_url(ac.kaban_web_url):
-        errors.append(f"slack_amy_channel.kaban_web_url: invalid URL {ac.kaban_web_url!r}")
     _validate_secret_source(
         errors,
         "slack_amy_channel",
@@ -822,35 +798,11 @@ def validate_config(config: InletsConfig) -> list[str]:
         errors.append("slack_amy_channel.card_type: must not be empty")
     if not ac.default_lane.strip():
         errors.append("slack_amy_channel.default_lane: must not be empty")
-    if not ac.urgent_lane.strip():
-        errors.append("slack_amy_channel.urgent_lane: must not be empty")
-    if ac.source_link_mode not in VALID_AMY_SOURCE_LINK_MODES:
-        errors.append(
-            "slack_amy_channel.source_link_mode: must be one of "
-            f"{sorted(VALID_AMY_SOURCE_LINK_MODES)}, got {ac.source_link_mode!r}"
-        )
     proc_e = ac.processed_emoji.strip(": ")
-    comp_e = ac.completed_emoji.strip(": ")
-    disc_e = ac.discarded_emoji.strip(": ")
     if not proc_e:
         errors.append("slack_amy_channel.processed_emoji: must not be empty")
     if ac.capture_emoji is not None and not ac.capture_emoji.strip(": "):
         errors.append("slack_amy_channel.capture_emoji: must not be empty when set")
-    if not comp_e:
-        errors.append("slack_amy_channel.completed_emoji: must not be empty")
-    if not disc_e:
-        errors.append("slack_amy_channel.discarded_emoji: must not be empty")
-    if (
-        ac.sync_status_reactions
-        and proc_e
-        and comp_e
-        and disc_e
-        and len({proc_e, comp_e, disc_e}) < 3
-    ):
-        errors.append(
-            "slack_amy_channel: processed_emoji, completed_emoji, and discarded_emoji "
-            "must be distinct"
-        )
     for mcp_field in (
         "history_tool",
         "replies_tool",
@@ -1653,21 +1605,8 @@ def _parse_slack_amy_channel(
             "target_board",
             "card_type",
             "default_lane",
-            "urgent_lane",
-            "urgent_keywords",
-            "source_link_mode",
-            "fetch_original_thread",
-            "kaban_web_url",
             "processed_emoji",
-            "completed_emoji",
-            "discarded_emoji",
             "react_on_create",
-            "reply_in_thread",
-            "sync_status_reactions",
-            "replace_processed_emoji",
-            "reply_on_status_change",
-            "completed_lanes",
-            "discarded_lanes",
             "capture_emoji",
             "max_pages",
             "watermark_overlap_seconds",
@@ -1685,10 +1624,6 @@ def _parse_slack_amy_channel(
         mcp_headers[key] = val
 
     defaults = SlackAmyChannelConfig()
-    kaban_web_raw = _str_or_none(sec.get("kaban_web_url"), "slack_amy_channel.kaban_web_url")
-    kaban_web_url = kaban_web_raw.strip().rstrip("/") if kaban_web_raw else None
-    if kaban_web_url == "":
-        kaban_web_url = None
     ws_raw = _str_or_none(sec.get("workspace_domain"), "slack_amy_channel.workspace_domain")
     workspace_domain = ws_raw.strip() if ws_raw else None
     if workspace_domain == "":
@@ -1743,74 +1678,15 @@ def _parse_slack_amy_channel(
         default_lane=_str_val(
             sec.get("default_lane"), "slack_amy_channel.default_lane", defaults.default_lane
         ).strip(),
-        urgent_lane=_str_val(
-            sec.get("urgent_lane"), "slack_amy_channel.urgent_lane", defaults.urgent_lane
-        ).strip(),
-        urgent_keywords=_str_tuple(
-            sec.get("urgent_keywords"),
-            "slack_amy_channel.urgent_keywords",
-            defaults.urgent_keywords,
-        ),
-        source_link_mode=_str_val(
-            sec.get("source_link_mode"),
-            "slack_amy_channel.source_link_mode",
-            defaults.source_link_mode,
-        ).strip(),
-        fetch_original_thread=_bool_val(
-            sec.get("fetch_original_thread"),
-            "slack_amy_channel.fetch_original_thread",
-            defaults.fetch_original_thread,
-        ),
-        kaban_web_url=kaban_web_url,
         processed_emoji=_str_val(
             sec.get("processed_emoji"),
             "slack_amy_channel.processed_emoji",
             defaults.processed_emoji,
         ).strip(": "),
-        completed_emoji=_str_val(
-            sec.get("completed_emoji"),
-            "slack_amy_channel.completed_emoji",
-            defaults.completed_emoji,
-        ).strip(": "),
-        discarded_emoji=_str_val(
-            sec.get("discarded_emoji"),
-            "slack_amy_channel.discarded_emoji",
-            defaults.discarded_emoji,
-        ).strip(": "),
         react_on_create=_bool_val(
             sec.get("react_on_create"),
             "slack_amy_channel.react_on_create",
             defaults.react_on_create,
-        ),
-        reply_in_thread=_bool_val(
-            sec.get("reply_in_thread"),
-            "slack_amy_channel.reply_in_thread",
-            defaults.reply_in_thread,
-        ),
-        sync_status_reactions=_bool_val(
-            sec.get("sync_status_reactions"),
-            "slack_amy_channel.sync_status_reactions",
-            defaults.sync_status_reactions,
-        ),
-        replace_processed_emoji=_bool_val(
-            sec.get("replace_processed_emoji"),
-            "slack_amy_channel.replace_processed_emoji",
-            defaults.replace_processed_emoji,
-        ),
-        reply_on_status_change=_bool_val(
-            sec.get("reply_on_status_change"),
-            "slack_amy_channel.reply_on_status_change",
-            defaults.reply_on_status_change,
-        ),
-        completed_lanes=_str_tuple(
-            sec.get("completed_lanes"),
-            "slack_amy_channel.completed_lanes",
-            defaults.completed_lanes,
-        ),
-        discarded_lanes=_str_tuple(
-            sec.get("discarded_lanes"),
-            "slack_amy_channel.discarded_lanes",
-            defaults.discarded_lanes,
         ),
         capture_emoji=capture_emoji,
         max_pages=_int_val(

@@ -262,6 +262,7 @@ class EmailInlet:
                         lane=self.config.lane,
                         title=title,
                         body="\n".join(body_lines),
+                        source=f"email://{msg_id}" if msg_id else "email://message",
                         type="note",
                         inlet=self.name,
                     )

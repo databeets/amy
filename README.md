@@ -75,18 +75,25 @@ By default (Model 2), `scripts/install-skills.sh` installs all 24 skills in stan
 
 ### 4. Configure and start `kaban-dispatcher`
 
-Copy either `examples/kaban-dispatcher.opencode.toml` or `examples/kaban-dispatcher.claude.toml` to `~/.config/databeets/kaban-dispatcher.toml`, edit `workdir` to point at `/path/to/org-brain`, set your preferred `model`, and tighten permissions (`chmod 600` is required by `kaban-dispatcher`):
+Configure `kaban-dispatcher` in the unified `~/.config/databeets/config.toml` (`[agents]` / `[runners.*]`, plus top-level `url`, `org_brain`, `repos_dir`, and `skills`; see `examples/kaban-dispatcher.opencode.toml` and `examples/kaban-dispatcher.claude.toml` as standalone reference examples). When any token (`token_file` or `token_ref`) is configured, `chmod 600 ~/.config/databeets/config.toml` is required by `kaban-dispatcher`:
 
 ```sh
 mkdir -p ~/.config/databeets ~/.local/share/databeets/dispatcher ~/.local/state/databeets/logs
-cp examples/kaban-dispatcher.opencode.toml ~/.config/databeets/kaban-dispatcher.toml
-chmod 600 ~/.config/databeets/kaban-dispatcher.toml
-# Edit workdir and model in ~/.config/databeets/kaban-dispatcher.toml
-# (defaults: skills_dirs = ["~/.config/databeets/skills"],
+# In ~/.config/databeets/config.toml, add e.g.:
+#   org_brain = "/path/to/org-brain"
+#   skills = ["~/.config/databeets/skills"]
+#   [agents]
+#   harness = "claude"
+#   model = "claude-sonnet-4-6"
+#   yolo = true
+#   [runners.context-analyst]
+#   model = "claude-opus-4-6"
+#   effort = "high"
+# (defaults in shared config.toml:
 #  state_dir = "~/.local/share/databeets/dispatcher",
 #  log_file = "~/.local/state/databeets/logs/kaban-dispatcher.log")
-kaban-dispatcher --config ~/.config/databeets/kaban-dispatcher.toml --check
-kaban-dispatcher --config ~/.config/databeets/kaban-dispatcher.toml
+kaban-dispatcher --check
+kaban-dispatcher
 ```
 
 ### 5. Configure and run `amy-inlets` (Wave 2 Signal Ingestion & Recurrence)
@@ -112,7 +119,7 @@ PYTHONPATH=inlets/src python3 -m amy_inlets slack-snapshot --link "https://works
 
 #### Unified Databeets XDG Layout & Keychain Conventions
 
-- **Config (`~/.config/databeets/`)**: `inlets.toml`, `kaban-dispatcher.toml`, optional shared `config.toml` (`url` / `[client].url` inherited by `amy-inlets` when `[kaban].url` is omitted), and `skills/` (`~/.config/databeets/skills/`).
+- **Config (`~/.config/databeets/`)**: unified `config.toml` (shared `url`, `org_brain`, `repos_dir`, `skills`, `[client]`, and `[agents]` / `[runners.*]`; `url` / `[client].url` is also inherited by `amy-inlets` when `[kaban].url` is omitted; optional standalone `dispatcher.toml` overrides it), `inlets.toml`, and `skills/` (`~/.config/databeets/skills/`).
 - **State (`~/.local/share/databeets/`)**: `inlets/` (`dedup.db`, `slack-actions.jsonl`, Linux `mcp-oauth-tokens.json`) and `dispatcher/`.
 - **Logs (`~/.local/state/databeets/logs/`)**: `amy-inlets.log` and `kaban-dispatcher.log`.
 - **Secrets (`token_ref`) & Keychain**: unified `token_ref` supports `keychain:<service>/<account>`, `file:<path>` (enforces regular file + `0600` on POSIX), and `env:<VAR>`. MCP OAuth tokens default to macOS Keychain service `databeets.inlets` (with automatic fallback read/delete from legacy `amy-inlets.mcp-oauth`).
@@ -235,8 +242,8 @@ Open your preferred coding/agent harness (OpenCode, Claude Code, Antigravity, or
 
 ## Companion Releases
 
-- **Thin Amy macOS client ([`databeets/amy-mac`](https://github.com/databeets/amy-mac) `v0.1.0`)**: menu-bar and hotkey companion for quick capture, morning/evening ritual triggers, and one-click triage approvals backed by Kaban's HTTP API and event stream.
-- **Kaban dates, hierarchy & Timeline/Gantt ([`databeets/kaban`](https://github.com/databeets/kaban) `v0.2.0`)**: native `start_date`, `due_date`, and `parent_id` card fields plus Timeline/Gantt views in Kaban, supported end-to-end by `amy-inlets` and the `projects` workflows.
+- **Thin Amy macOS client ([`databeets/amy-mac`](https://github.com/databeets/amy-mac) `v0.3.0`)**: menu-bar and hotkey companion for quick capture, morning/evening ritual triggers, and one-click triage approvals backed by Kaban's HTTP API and event stream.
+- **Kaban dates, hierarchy & Timeline/Gantt ([`databeets/kaban`](https://github.com/databeets/kaban) `v0.4.0`)**: native `start_date`, `due_date`, and `parent_id` card fields plus Timeline/Gantt views in Kaban, supported end-to-end by `amy-inlets` and the `projects` workflows.
 
 ## License
 
